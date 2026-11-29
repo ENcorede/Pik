@@ -1,971 +1,3097 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PikGame Widget Bot — Telegram Bot API 10.4 (beta)
-Install: pip install aiohttp
-Run: BOT_TOKEN="..." python pikgame.py
+AnonBit — анонимные посты и приватные диалоги 1:1 (Telegram-бот, один файл).
+
+Установка:   pip install -U "aiogram>=3.25"
+Запуск:      BOT_TOKEN=123:ABC python anonbit.py
+База:        anon.bd (SQLite). Сообщения чатов из диалогов НЕ сохраняются.
+             Медиа активных постов хранится в backup/media и удаляется по истечении поста.
 """
-import asyncio, json, logging, os, random, sqlite3
-from datetime import datetime, timezone
-from html import escape
+import asyncio, html, json, logging, os, random, re, secrets, shutil, sqlite3, string, time, zipfile
+from datetime import datetime, timedelta, timezone
 
-import aiohttp
+from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode, ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError
+from aiogram.filters import Command, CommandObject, CommandStart, Filter, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, Message, CallbackQuery,
+                           LabeledPrice, PreCheckoutQuery, BufferedInputFile, FSInputFile, ChatMemberUpdated)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-if not BOT_TOKEN:
-    raise RuntimeError("Set BOT_TOKEN environment variable")
+# ====================== НАСТРОЙКИ ======================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "PASTE_YOUR_TOKEN_HERE")
+ADMINS = {6977407005, 5068550043}
+DB_FILE = os.getenv("DB_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "anon.bd")
+BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_FILE)), "backup")
+MEDIA_DIR = os.path.join(BACKUP_DIR, "media")
+IMPORT_DIR = os.path.join(BACKUP_DIR, "imports")
+os.makedirs(MEDIA_DIR, exist_ok=True)
+os.makedirs(IMPORT_DIR, exist_ok=True)
+MEDIA_EXT = {"photo": ".jpg", "video": ".mp4", "animation": ".mp4", "audio": ".mp3",
+             "voice": ".ogg", "sticker": ".webp", "video_note": ".mp4"}
+TZ = timezone(timedelta(hours=3))
+POST_MAX = 900
+POST_TTL = 12 * 3600
+POST_TTL_PREM = 16 * 3600
+POST_COOLDOWN = 120
+SUPPORT_COOLDOWN = 600
+RATE_WINDOW = 300
+IDLE_TTL = 3600
+DEFAULT_CFG = {"p30": 100, "p60": 150, "p90": 250, "p_handle": 30}   # цены, меняются в админ-панели
+PREM_DAYS = (30, 60, 90)
+PREM_FOREVER = 4102444800
+MAX_WARNS = 5
+REASONS = ["Спам", "Оскорбления", "Неприемлемый контент", "Мошенничество", "Другое"]
+CAPTCHA_TTL = 12 * 3600
+MAX_CAPTCHA_ATTEMPTS = 4
+CAPTCHA_EMOJIS = ["🐸", "🐲", "🐊", "🫎", "🦊", "🐺", "🐱", "🐶", "🐭", "🐻‍❄️", "🐼", "🦁", "🐯", "🐢", "🦓",
+                  "🐥", "🦜", "🦅", "🦉", "🦚", "🐦‍🔥", "🐧", "🐡", "🦀", "🕷️", "🪳", "🪰", "🐝", "🐞", "🐛", "🦠", "🍓"]
+PRIZE_OPTS = [(30, "1 мес"), (60, "2 мес"), (90, "3 мес"), (180, "6 мес"), (365, "1 год"), (730, "2 года")]
+PRIZE_LBL = {d: t for d, t in PRIZE_OPTS}
+REF_EMOJI_ID = "5188337845235920799"
+HANDLE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,15}")   # юз пользователя: 5–16, латиница/цифры/_, не с цифры и не с _
 
-ADMINS = {5068550043, 6977407005}
-DB_FILE = "pikgame.sqlite3"
-API = f"https://api.telegram.org/beta/bot{BOT_TOKEN}"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-
-session = None
-offset = 0
-GAME_STATES: dict = {}
-
-MS_SIZE, MS_MINES = 10, 15
-SN_SIZE = 15
-TT_W, TT_H = 10, 20
-
-SLOT_SYMBOLS = ['🍒', '🍋', '🍊', '🍇', '🔔', '⭐', '7️⃣', '💎']
-SLOT_PAYOUTS = {'🍒': 3, '🍋': 5, '🍊': 8, '🍇': 12, '🔔': 20, '⭐': 40, '7️⃣': 80, '💎': 150}
-SLOT_BET, SLOT_START = 10, 1000
-
-FISH_LIST = [
-    ('🐟', 1, 'Окунь', 30), ('🐠', 2, 'Карась', 25), ('🐡', 3, 'Лещ', 20),
-    ('🦈', 8, 'Акула', 10), ('🐋', 20, 'Кит', 5), ('👢', 0, 'Ботинок', 5),
-    ('🪝', 0, 'Крючок', 3), ('💎', 50, 'Сокровище', 2),
+# ====================== ПРЕМИУМ-ЭМОДЗИ ======================
+_E = [
+    ("🪙", "coin", "5188506753414768121"), ("🔔", "bell", "5188607075260872619"),
+    ("🚫", "stop", "5188551614348180053"), ("💬", "chat", "5188668218415292842"),
+    ("👤", "user", "5188337845235920799"), ("👑", "crown", "5188419973600550272"),
+    ("💎", "gem", "5188434739698121158"), ("🏅", "medal", "5188576241690649996"),
+    ("\u26a0\ufe0f", "warn", "5188622339574638160"), ("🔍", "search", "5188548178374339492"),
+    ("❌", "cross", "5188605305734343873"), ("\u2709\ufe0f", "mail", "5188215606171709543"),
+    ("🚀", "rocket", "5190723811237998613"), ("🪪", "card", "5190423124872573151"),
+    ("💭", "think", "5188526007753158890"), ("\u2699\ufe0f", "gear", "5188230685801887352"),
+    ("\u25c0\ufe0f", "back", "5188677508429555184"), ("✅", "ok", "5188415051568034571"),
+    ("\u2611\ufe0f", "ok2", "5188674888499504935"), ("💾", "save", "5188641748531849143"),
+    ("8\ufe0f\u20e3", "n8", "5188225841078775926"), ("7\ufe0f\u20e3", "n7", "5190681565939673121"),
+    ("6\ufe0f\u20e3", "n6", "5188556965877425179"), ("4\ufe0f\u20e3", "n4", "5188163345009650694"),
+    ("3\ufe0f\u20e3", "n3", "5188439799169591238"), ("5\ufe0f\u20e3", "n5", "5188395084265074155"),
+    ("2\ufe0f\u20e3", "n2", "5188465358519972536"), ("1\ufe0f\u20e3", "n1", "5188305108995191280"),
+    ("#\ufe0f\u20e3", "nh", "5188380983887440513"), ("\U0001F575\u200d\u2642\ufe0f", "agent", "5188697742020487000"),
+    ("👎", "down", "5188342999196676914"), ("👍", "up", "5188399649815312429"),
+    ("\U0001F396\ufe0f", "medal2", "5188572341860344220"), ("0\ufe0f\u20e3", "n0", "5188678938653668128"),
+    ("🏪", "shop", "5188242896393904338"), ("💰", "money", "5188397352007804445"),
+    ("9\ufe0f\u20e3", "n9", "5188535443796308513"),
 ]
+IC = {name: eid for _, name, eid in _E}
 
-TT_SHAPES = {
-    'I': [(0, 0), (0, 1), (0, 2), (0, 3)],
-    'O': [(0, 0), (0, 1), (1, 0), (1, 1)],
-    'T': [(0, 0), (0, 1), (0, 2), (1, 1)],
-    'S': [(0, 1), (0, 2), (1, 0), (1, 1)],
-    'Z': [(0, 0), (0, 1), (1, 1), (1, 2)],
-    'J': [(0, 0), (1, 0), (1, 1), (1, 2)],
-    'L': [(0, 2), (1, 0), (1, 1), (1, 2)],
-}
 
-GAME_NAMES = {
-    'minesweeper': '💣 Сапёр', 'snake': '🐍 Змейка', 'fishing': '🎣 Рыбалка',
-    'casino777': '🎰 777 Казино', 'tetris': '🧱 Тетрис',
-}
+def _pat(ch):
+    if ch.endswith("\u20e3"):
+        return re.escape(ch[0]) + r"\ufe0f?\u20e3"
+    if ch.startswith("\U0001F575"):
+        return r"\U0001F575[\ufe0f\U0001F3FB-\U0001F3FF]?\u200d\u2642\ufe0f?"
+    return re.escape(ch.replace("\ufe0f", "")) + r"[\ufe0f\U0001F3FB-\U0001F3FF]?"
 
-# ============================================================
-#  DB
-# ============================================================
-def db():
-    c = sqlite3.connect(DB_FILE); c.row_factory = sqlite3.Row; return c
 
-def now_iso(): return datetime.now(timezone.utc).isoformat()
-def fmt(n): return f"{int(n):,}".replace(',', ' ')
+_RX = re.compile("|".join(f"(?P<g{i}>{_pat(ch)})" for i, (ch, _, _) in enumerate(_E)))
+_IDS = {f"g{i}": eid for i, (_, _, eid) in enumerate(_E)}
 
-def init_db():
-    with db() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
-            casino_coins INTEGER NOT NULL DEFAULT 1000, created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS game_stats(
-            user_id INTEGER PRIMARY KEY,
-            minesweeper_games INTEGER NOT NULL DEFAULT 0,
-            minesweeper_wins  INTEGER NOT NULL DEFAULT 0,
-            snake_games   INTEGER NOT NULL DEFAULT 0,
-            snake_best    INTEGER NOT NULL DEFAULT 0,
-            fishing_games INTEGER NOT NULL DEFAULT 0,
-            fishing_score INTEGER NOT NULL DEFAULT 0,
-            casino_games  INTEGER NOT NULL DEFAULT 0,
-            casino_wins   INTEGER NOT NULL DEFAULT 0,
-            tetris_games  INTEGER NOT NULL DEFAULT 0,
-            tetris_best   INTEGER NOT NULL DEFAULT 0,
-            tetris_lines  INTEGER NOT NULL DEFAULT 0);
-        """)
-        c.commit()
 
-def ensure_user(u):
-    with db() as c:
-        c.execute("""INSERT INTO users(user_id,username,first_name,created_at) VALUES(?,?,?,?)
-        ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name""",
-            (u['id'], u.get('username'), u.get('first_name'), now_iso()))
-        c.execute("INSERT OR IGNORE INTO game_stats(user_id) VALUES(?)", (u['id'],)); c.commit()
+def P(text):
+    """Заменяет обычные эмодзи из списка на премиум-эмодзи. Только для текста бота, не для текста пользователя."""
+    def rep(m):
+        return f'<tg-emoji emoji-id="{_IDS[m.lastgroup]}">{m.group(0)}</tg-emoji>'
+    return _RX.sub(rep, text)
 
-def bump(uid, field, value, mode='add'):
-    ensure_user({'id': uid})
-    with db() as c:
-        if mode == 'add': c.execute(f"UPDATE game_stats SET {field}={field}+? WHERE user_id=?", (value, uid))
-        elif mode == 'max': c.execute(f"UPDATE game_stats SET {field}=MAX({field},?) WHERE user_id=?", (value, uid))
-        c.commit()
 
-def get_coins(uid):
-    with db() as c:
-        r = c.execute("SELECT casino_coins FROM users WHERE user_id=?", (uid,)).fetchone()
-        return int(r['casino_coins']) if r else SLOT_START
+def T(tpl, **kw):
+    vals = {k: (str(v) if k.endswith("_h") else html.escape(str(v))) for k, v in kw.items()}
+    return P(tpl).format(**vals)
 
-def set_coins(uid, v):
-    with db() as c:
-        c.execute("UPDATE users SET casino_coins=? WHERE user_id=?", (v, uid)); c.commit()
 
-# ============================================================
-#  API
-# ============================================================
-async def api(method, data=None):
-    async with session.post(f"{API}/{method}", json=data or {}) as r:
-        obj = await r.json(content_type=None)
-        if not obj.get('ok'): raise RuntimeError(f"{method}: {obj.get('description')}")
-        return obj.get('result')
+def kc(n):
+    return "".join(f"{d}\ufe0f\u20e3" for d in str(n))
 
-async def send_message(chat_id, text, **kw):
-    data = {'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'}; data.update(kw)
-    return await api('sendMessage', data)
 
-async def answer_widget(qid, payload):
-    if isinstance(payload, dict):
-        payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
-    try: await api('answerWidgetQuery', {'widget_query_id': qid, 'data': payload[:1900]})
-    except Exception: logging.exception("answerWidgetQuery failed")
+G, BL, R = "success", "primary", "danger"
 
-async def send_game_widget(chat_id, chat_data='menu'):
-    # ⬇️ ВАЖНО: height не больше ~640, иначе Telegram масштабирует виджет вниз
-    return await api('sendWidget', {
-        'chat_id': chat_id, 'html': GAME_WIDGET_HTML,
-        'width': 360, 'height': 640,
-        'allow_queries': True, 'chat_data': chat_data
-    })
 
-# ============================================================
-#  Widget HTML — fills viewport 1:1
-# ============================================================
-GAME_WIDGET_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<style>
-*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{width:100%;height:100%;overflow:hidden}
-body{
-  position:fixed;inset:0;
-  padding:6px;
-  display:flex;
-  background:linear-gradient(165deg,#AECFE9,#82AEDB 55%,#6E9AC9);
-  color:#0F2440;
-  font-family:ui-rounded,'SF Pro Rounded',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
-  font-size:14px;font-weight:600;-webkit-font-smoothing:antialiased;
-}
-.wrap{
-  flex:1 1 auto;min-width:0;min-height:0;
-  display:flex;flex-direction:column;
-  background:#fff;border-radius:20px;
-  padding:10px 10px 6px;
-  box-shadow:0 20px 44px rgba(30,64,120,.22),0 3px 10px rgba(30,64,120,.10);
-  overflow:hidden;
-}
-.brand{font-size:clamp(8px,2.6vw,11px);font-weight:800;letter-spacing:2px;
- color:#6E9AC9;text-transform:uppercase;flex-shrink:0}
-.title{font-size:clamp(15px,5vw,20px);font-weight:900;letter-spacing:-.4px;
- color:#0F2440;margin:3px 0 1px;flex-shrink:0;line-height:1.15}
-.sub{font-size:clamp(10px,3.2vw,12px);color:#6E86A0;line-height:1.35;
- margin-bottom:4px;flex-shrink:0}
-#scorebar{display:none;justify-content:space-between;gap:6px;
- padding:6px 10px;background:#F5F9FE;border-radius:10px;margin:4px 0 5px;
- font-size:clamp(9px,2.9vw,11px);color:#2E5C8A;flex-shrink:0}
-#scorebar.on{display:flex}
-#scorebar b{color:#0F2440}
-.content{flex:1 1 0;min-height:0;display:flex;flex-direction:column;
- overflow:hidden;gap:5px}
-.content.center{justify-content:center;align-items:stretch;text-align:center}
-.board-wrap{flex:1 1 0;min-height:0;display:flex;align-items:center;
- justify-content:center;padding:2px;position:relative}
-.board{display:grid;gap:2px;background:#D8E4F0;padding:4px;border-radius:10px;
- box-shadow:inset 0 0 0 2px #B8CCE0}
-.cell{display:flex;align-items:center;justify-content:center;border:0;border-radius:3px;
- font-weight:800;cursor:default;padding:0;font-family:inherit;color:#0F2440;
- font-size:inherit;overflow:hidden;user-select:none;line-height:1}
-.cell.hidden{background:linear-gradient(180deg,#8FB3D4,#6E9AC9);cursor:pointer;
- box-shadow:inset 0 1px 0 rgba(255,255,255,.35)}
-.cell.hidden:active{filter:brightness(.9)}
-.cell.flag{background:#FFE5A0}
-.cell.revealed{background:#EAF2FB}
-.cell.mine{background:#FF6B6B;color:#fff}
-.cell.snake-head{background:#2E5C8A}
-.cell.snake-body{background:#4B9BDE}
-.cell.food{background:#FF6B6B}
-.cell.piece-I{background:#00CED1}.cell.piece-O{background:#FFD700}
-.cell.piece-T{background:#9932CC}.cell.piece-S{background:#32CD32}
-.cell.piece-Z{background:#FF4500}.cell.piece-J{background:#1E90FF}
-.cell.piece-L{background:#FF8C00}
-.text{padding:7px 10px;background:#F5F9FE;border-radius:10px;
- font-size:clamp(10px,3vw,12px);color:#2E5C8A;line-height:1.45;
- white-space:pre-wrap;word-break:break-word;flex-shrink:0}
-.reels{flex:1 1 0;min-height:0;display:flex;justify-content:center;gap:8px;
- padding:10px;background:linear-gradient(180deg,#0F2440,#1a3a5e);border-radius:14px}
-.reel{flex:1;max-width:120px;display:flex;align-items:center;justify-content:center;
- background:#fff;border-radius:12px;font-size:clamp(28px,10vh,64px);
- box-shadow:inset 0 -4px 0 rgba(0,0,0,.1)}
-.controls{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:5px;flex-shrink:0}
-.controls .btn{height:clamp(40px,8vh,54px);font-size:clamp(15px,4.5vw,22px);padding:0}
-.fish-box{flex:1 1 0;min-height:0;display:flex;align-items:center;
- justify-content:center;font-size:clamp(80px,32vh,220px);line-height:1}
-.menu-grid{flex:1 1 0;min-height:0;display:grid;
- grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr 1fr;gap:6px}
-.menu-card{background:#F5F9FE;border:0;border-radius:16px;
- display:flex;flex-direction:column;align-items:center;justify-content:center;
- gap:4px;cursor:pointer;padding:6px;font-family:inherit;
- box-shadow:inset 0 0 0 2px #E1EAF5;min-height:0;min-width:0;
- transition:transform .12s,filter .2s}
-.menu-card:active{transform:scale(.96);filter:brightness(.97)}
-.menu-card.primary{background:linear-gradient(180deg,#E8F2FC,#D8E8F9);
- box-shadow:inset 0 0 0 2px #C5DAF0,0 4px 12px rgba(33,126,206,.10)}
-.menu-emoji{font-size:clamp(28px,10vh,60px);line-height:1}
-.menu-name{font-size:clamp(11px,3.4vw,14px);font-weight:800;
- color:#2E5C8A;letter-spacing:-.1px}
-.buttons{display:grid;grid-template-columns:1fr 1fr;gap:5px;
- margin-top:5px;flex-shrink:0}
-.btn{display:flex;align-items:center;justify-content:center;
- height:clamp(38px,8vh,50px);border:0;border-radius:999px;
- background:#EAF2FB;color:#2E5C8A;font-family:inherit;
- font-size:clamp(11px,3.4vw,14px);font-weight:800;cursor:pointer;
- padding:0 10px;box-shadow:inset 0 1px 0 rgba(255,255,255,.6);
- transition:transform .12s,filter .2s}
-.btn.primary{background:linear-gradient(180deg,#3A93E0,#217ECE);color:#fff;
- box-shadow:0 6px 16px rgba(33,126,206,.32)}
-.btn.wide{grid-column:1/-1}
-.btn:active{transform:scale(.97)}
-</style></head><body><div class="wrap" id="wrap">
-<div class="brand">PIKGAME</div>
-<div class="title" id="title">Загрузка</div>
-<div class="sub" id="sub"></div>
-<div id="scorebar"></div>
-<div class="content" id="content"></div>
-<div class="buttons" id="buttons"></div>
-</div>
-<script>
-const $=id=>document.getElementById(id);
+def B(text, cb, style=None, icon=None):
+    kw = {"text": text, "callback_data": cb}
+    if style:
+        kw["style"] = style
+    if icon:
+        kw["icon_custom_emoji_id"] = IC.get(icon, icon)
+    return InlineKeyboardButton(**kw)
 
-function layoutBoard(){
-  const wrap=document.querySelector('.board-wrap');
-  if(!wrap)return;
-  const board=wrap.querySelector('.board');
-  if(!board)return;
-  const rect=wrap.getBoundingClientRect();
-  const W=rect.width-6;
-  const H=rect.height-6;
-  if(W<20||H<20)return;
-  const ratio=parseFloat(board.dataset.ratio||'1');
-  let width=W,height=W/ratio;
-  if(height>H){height=H;width=H*ratio}
-  board.style.width=Math.floor(width)+'px';
-  board.style.height=Math.floor(height)+'px';
-}
-function relayout(){
-  layoutBoard();
-  requestAnimationFrame(layoutBoard);
-  setTimeout(layoutBoard,50);
-  setTimeout(layoutBoard,200);
-  setTimeout(layoutBoard,500);
-}
-window.addEventListener('resize',relayout);
-window.addEventListener('orientationchange',()=>setTimeout(relayout,200));
-if(window.ResizeObserver){
-  try{new ResizeObserver(relayout).observe($('content'))}catch(e){}
-}
 
-function buzz(){try{TelegramWidget.HapticFeedback.impactOccurred('light')}catch(e){}}
-async function req(a){buzz();try{
-  let r=await TelegramWidget.request(a);
-  if(r&&r.result){let d=JSON.parse(r.result);render(d)}
-}catch(e){try{TelegramWidget.HapticFeedback.notificationOccurred('error')}catch(_){}}}
+def KB(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-function render(d){
-  $('title').textContent=d.title||'';
-  $('sub').textContent=d.sub||'';
-  const sb=$('scorebar');sb.innerHTML='';sb.classList.remove('on');
-  if(d.scorebar&&d.scorebar.length){
-    sb.classList.add('on');
-    d.scorebar.forEach(i=>{
-      let s=document.createElement('span');
-      s.innerHTML=i.label+' <b>'+i.value+'</b>';
-      sb.appendChild(s);
-    });
-  }
-  const c=$('content');c.innerHTML='';c.className='content';
-  if(d.games){ c.appendChild(drawMenu(d)); }
-  else {
-    if(!d.game)c.classList.add('center');
-    if(d.game==='minesweeper')c.appendChild(drawMinesweeper(d));
-    else if(d.game==='snake')c.appendChild(drawSnake(d));
-    else if(d.game==='tetris')c.appendChild(drawTetris(d));
-    else if(d.game==='fishing')c.appendChild(drawFishing(d));
-    else if(d.game==='casino777')c.appendChild(drawCasino(d));
-    else if(d.emoji){
-      const box=document.createElement('div');box.className='fish-box';box.textContent=d.emoji;
-      c.appendChild(box);
-    }
-    if(d.text){let t=document.createElement('div');t.className='text';t.textContent=d.text;c.appendChild(t)}
-    if(d.controls_grid&&d.controls_grid.length){
-      let ct=document.createElement('div');ct.className='controls';
-      d.controls_grid.forEach(b=>{
-        let el=document.createElement('button');el.className='btn';el.textContent=b.label;
-        el.onclick=()=>req(b.action);ct.appendChild(el);
-      });
-      c.appendChild(ct);
-    }
-  }
-  renderButtons(d.buttons||[]);
-  relayout();
-}
 
-function renderButtons(btns){
-  const box=$('buttons');box.innerHTML='';
-  if(!btns||!btns.length){box.style.display='none';return}
-  box.style.display='grid';
-  btns.forEach(b=>{
-    let el=document.createElement('button');
-    el.className='btn '+(b.primary?'primary ':'')+(b.wide?'wide ':'');
-    el.textContent=b.label;el.onclick=()=>req(b.action);box.appendChild(el);
-  });
-}
+def BACK(cb):
+    return [B("Назад", cb, None, "back")]
 
-function drawMenu(d){
-  const g=document.createElement('div');g.className='menu-grid';
-  d.games.forEach(x=>{
-    const card=document.createElement('button');
-    card.className='menu-card'+(x.primary?' primary':'');
-    const em=document.createElement('div');em.className='menu-emoji';em.textContent=x.emoji;
-    const nm=document.createElement('div');nm.className='menu-name';nm.textContent=x.name;
-    card.appendChild(em);card.appendChild(nm);
-    card.onclick=()=>req(x.action||('start:'+x.key));
-    g.appendChild(card);
-  });
-  return g;
-}
 
-function drawMinesweeper(d){
-  const wrap=document.createElement('div');wrap.className='board-wrap';
-  const g=document.createElement('div');g.className='board';g.dataset.ratio='1';
-  g.style.gridTemplateColumns='repeat('+d.size+', 1fr)';
-  g.style.gridTemplateRows='repeat('+d.size+', 1fr)';
-  g.style.fontSize='clamp(9px,2vh,18px)';
-  for(let r=0;r<d.size;r++)for(let c=0;c<d.size;c++){
-    const ch=d.board[r*d.size+c];
-    const el=document.createElement('button');el.className='cell';
-    if(ch==='H'){el.classList.add('hidden');el.onclick=()=>req('ms:r:'+r+':'+c)}
-    else if(ch==='F'){el.classList.add('hidden','flag');el.textContent='🚩';el.onclick=()=>req('ms:r:'+r+':'+c)}
-    else if(ch==='X'){el.classList.add('mine');el.textContent='💣'}
-    else if(ch==='.'){el.classList.add('revealed')}
-    else{el.classList.add('revealed');el.textContent=ch;
-      el.style.color=['','#4B9BDE','#32CD32','#FF8C00','#FF4500','#9932CC','#8B0000','#0F2440','#0F2440'][parseInt(ch)||0]}
-    g.appendChild(el);
-  }
-  wrap.appendChild(g);return wrap;
-}
+# ====================== БАЗА ДАННЫХ ======================
+db = sqlite3.connect(DB_FILE, check_same_thread=False, isolation_level=None)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(
+ tg_id INTEGER PRIMARY KEY, uid TEXT UNIQUE, username TEXT DEFAULT '',
+ premium_until INTEGER DEFAULT 0, warns INTEGER DEFAULT 0, strikes INTEGER DEFAULT 0,
+ banned INTEGER DEFAULT 0, ban_reason TEXT DEFAULT '', muted_until INTEGER DEFAULT 0,
+ search_n INTEGER DEFAULT 1, anon_on INTEGER DEFAULT 1, stats_on INTEGER DEFAULT 1,
+ msgs INTEGER DEFAULT 0, posts_cnt INTEGER DEFAULT 0, dialogs_cnt INTEGER DEFAULT 0,
+ likes INTEGER DEFAULT 0, dislikes INTEGER DEFAULT 0,
+ last_post INTEGER DEFAULT 0, last_support INTEGER DEFAULT 0, promo_fail INTEGER DEFAULT 0,
+ blocked INTEGER DEFAULT 0, role TEXT DEFAULT '', created INTEGER DEFAULT 0,
+ captcha_ok INTEGER DEFAULT 0, captcha_deadline INTEGER DEFAULT 0, captcha_attempts INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS posts(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, ctype TEXT, text TEXT DEFAULT '',
+ file_id TEXT DEFAULT '', created INTEGER, expires INTEGER);
+CREATE TABLE IF NOT EXISTS dialogs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, a INTEGER, b INTEGER, post_id INTEGER DEFAULT 0,
+ started INTEGER, last_act INTEGER, had_msg INTEGER DEFAULT 0, warned INTEGER DEFAULT 0,
+ ended INTEGER DEFAULT 0, ended_at INTEGER DEFAULT 0, ended_by INTEGER DEFAULT 0,
+ a_msg INTEGER DEFAULT 0, b_msg INTEGER DEFAULT 0, a_ded INTEGER DEFAULT 0, b_ded INTEGER DEFAULT 0,
+ rate_closed INTEGER DEFAULT 0, a_cnt INTEGER DEFAULT 0, b_cnt INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ratings(
+ dialog_id INTEGER, rater INTEGER, target INTEGER, value INTEGER, ts INTEGER,
+ PRIMARY KEY(dialog_id, rater));
+CREATE TABLE IF NOT EXISTS reports(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, reporter INTEGER, target INTEGER, reason TEXT,
+ kind TEXT, post_id INTEGER DEFAULT 0, status TEXT DEFAULT 'open', created INTEGER,
+ handled_by INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS support(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT DEFAULT '',
+ status TEXT DEFAULT 'open', created INTEGER, answered_by INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, shown TEXT, kind TEXT, uses_left INTEGER, created INTEGER);
+CREATE TABLE IF NOT EXISTS promo_uses(code TEXT, user_id INTEGER, PRIMARY KEY(code, user_id));
+CREATE TABLE IF NOT EXISTS chatlog(dialog_id INTEGER, sender INTEGER, ts INTEGER, ctype TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS drafts(tg_id INTEGER PRIMARY KEY, ctype TEXT, text TEXT, file_id TEXT, extra TEXT, mid INTEGER);
+CREATE TABLE IF NOT EXISTS fsm(k TEXT PRIMARY KEY, state TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT);
+CREATE TABLE IF NOT EXISTS tracked(chat_id INTEGER, msg_id INTEGER, ts INTEGER, kind TEXT, PRIMARY KEY(chat_id, msg_id));
+CREATE TABLE IF NOT EXISTS letters(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, ts INTEGER);
+CREATE TABLE IF NOT EXISTS anons(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, post_id INTEGER, ts INTEGER);
+CREATE TABLE IF NOT EXISTS seen_posts(viewer INTEGER, post_id INTEGER, ts INTEGER, PRIMARY KEY(viewer, post_id));
+CREATE TABLE IF NOT EXISTS referrals(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invited INTEGER UNIQUE, ts INTEGER,
+ counted INTEGER DEFAULT 0, counted_ts INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS giveaways(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, icon TEXT DEFAULT '', need INTEGER DEFAULT 0,
+ modal TEXT DEFAULT '', created INTEGER, status TEXT DEFAULT 'active', ended_at INTEGER DEFAULT 0,
+ winner INTEGER DEFAULT 0, created_by INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS giveaway_users(gid INTEGER, user_id INTEGER, ts INTEGER, PRIMARY KEY(gid, user_id));
+CREATE TABLE IF NOT EXISTS giveaway_prizes(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, gid INTEGER, user_id INTEGER, days INTEGER, ts INTEGER, by_id INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+""")
 
-function drawSnake(d){
-  const wrap=document.createElement('div');wrap.className='board-wrap';
-  const g=document.createElement('div');g.className='board';g.dataset.ratio='1';
-  g.style.gridTemplateColumns='repeat('+d.size+', 1fr)';
-  g.style.gridTemplateRows='repeat('+d.size+', 1fr)';
-  for(let i=0;i<d.size*d.size;i++){
-    const ch=d.board[i];
-    const el=document.createElement('div');el.className='cell';
-    if(ch==='H')el.classList.add('snake-head');
-    else if(ch==='S')el.classList.add('snake-body');
-    else if(ch==='F')el.classList.add('food');
-    else el.classList.add('revealed');
-    g.appendChild(el);
-  }
-  wrap.appendChild(g);return wrap;
-}
+_had_captcha_col = "captcha_ok" in [x["name"] for x in db.execute("PRAGMA table_info(users)")]
 
-function drawTetris(d){
-  const wrap=document.createElement('div');wrap.className='board-wrap';
-  const g=document.createElement('div');g.className='board';
-  g.dataset.ratio=(d.width/d.height).toString();
-  g.style.gridTemplateColumns='repeat('+d.width+', 1fr)';
-  g.style.gridTemplateRows='repeat('+d.height+', 1fr)';
-  for(let i=0;i<d.width*d.height;i++){
-    const ch=d.board[i];
-    const el=document.createElement('div');el.className='cell';
-    if(ch==='.')el.classList.add('revealed');
-    else el.classList.add('piece-'+ch);
-    g.appendChild(el);
-  }
-  wrap.appendChild(g);return wrap;
-}
 
-function drawFishing(d){
-  const box=document.createElement('div');box.className='fish-box';
-  box.textContent=d.emoji||'🎣';return box;
-}
+def _ensure_col(table, col, ddl):
+    if col not in [x["name"] for x in db.execute(f"PRAGMA table_info({table})")]:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
-function drawCasino(d){
-  const box=document.createElement('div');box.className='reels';
-  for(let i=0;i<3;i++){
-    let el=document.createElement('div');el.className='reel';
-    el.textContent=(d.reels&&d.reels[i])||'❓';box.appendChild(el);
-  }
-  return box;
-}
 
-(async function(){
-  try{
-    let cd=(TelegramWidget.chatData||'menu');
-    let r=await TelegramWidget.request('init:'+cd);
-    if(r&&r.result)render(JSON.parse(r.result));
-    TelegramWidget.ready();
-    setTimeout(relayout,300);
-  }catch(e){
-    $('title').textContent='Ошибка';
-    $('sub').textContent=(e&&e.message)||String(e);
-  }
-})();
-</script></body></html>"""
+for _t, _c, _d in (("dialogs", "a_cnt", "INTEGER DEFAULT 0"), ("dialogs", "b_cnt", "INTEGER DEFAULT 0"),
+                   ("users", "kb_on", "INTEGER DEFAULT 0"),
+                   ("users", "captcha_ok", "INTEGER DEFAULT 0"),
+                   ("users", "captcha_deadline", "INTEGER DEFAULT 0"),
+                   ("users", "captcha_attempts", "INTEGER DEFAULT 0"),
+                   ("users", "handle", "TEXT DEFAULT ''"),
+                   ("users", "show_handle", "INTEGER DEFAULT 0"),
+                   ("users", "auto_on", "INTEGER DEFAULT 0"),
+                   ("promos", "target", "INTEGER DEFAULT 0"),
+                   ("posts", "media", "TEXT DEFAULT ''")):
+    _ensure_col(_t, _c, _d)
+if not _had_captcha_col:   # база от старой версии: прежние пользователи не проходят капчу заново
+    db.execute("UPDATE users SET captcha_ok=1")
+# юз уникален без учёта регистра; пустые значения в проверку не входят
+db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_users_handle ON users(lower(handle)) WHERE handle!=''")
 
-# ============================================================
-#  UI
-# ============================================================
-def btn(label, action, primary=False, wide=False):
-    return {'label': label, 'action': action, 'primary': primary, 'wide': wide}
 
-def menu_view(uid):
-    return {
-        'title': 'PikGame', 'sub': 'Выберите игру',
-        'games': [
-            {'key': 'minesweeper', 'emoji': '💣', 'name': 'Сапёр',   'primary': True},
-            {'key': 'snake',       'emoji': '🐍', 'name': 'Змейка',  'primary': True},
-            {'key': 'fishing',     'emoji': '🎣', 'name': 'Рыбалка'},
-            {'key': 'casino777',   'emoji': '🎰', 'name': '777'},
-            {'key': 'tetris',      'emoji': '🧱', 'name': 'Тетрис'},
-            {'action': 'show:rating', 'emoji': '📊', 'name': 'Рейтинг'},
-        ],
-        'buttons': []
-    }
+def q(sql, *a): return db.execute(sql, a).fetchall()
+def q1(sql, *a): return db.execute(sql, a).fetchone()
+def ex(sql, *a): return db.execute(sql, a)
+def now(): return int(time.time())
+def esc(s): return html.escape(str(s))
 
-# ============================================================
-#  MINESWEEPER
-# ============================================================
-def ms_init():
-    board = [[0]*MS_SIZE for _ in range(MS_SIZE)]
-    cells = [(r, c) for r in range(MS_SIZE) for c in range(MS_SIZE)]
-    for r, c in random.sample(cells, MS_MINES): board[r][c] = -1
-    for r, c in [(r, c) for r in range(MS_SIZE) for c in range(MS_SIZE) if board[r][c] == -1]:
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                nr, nc = r+dr, c+dc
-                if 0 <= nr < MS_SIZE and 0 <= nc < MS_SIZE and board[nr][nc] != -1:
-                    board[nr][nc] += 1
-    return {'board': board,
-            'revealed': [[False]*MS_SIZE for _ in range(MS_SIZE)],
-            'flagged': [[False]*MS_SIZE for _ in range(MS_SIZE)],
-            'status': 'playing'}
 
-def ms_encode(st):
-    out = []
-    for r in range(MS_SIZE):
-        for c in range(MS_SIZE):
-            if st['status'] == 'lost' and st['board'][r][c] == -1 and not st['flagged'][r][c]:
-                out.append('X')
-            elif st['flagged'][r][c]: out.append('F')
-            elif st['revealed'][r][c]:
-                v = st['board'][r][c]; out.append('.' if v == 0 else str(v))
-            else: out.append('H')
-    return ''.join(out)
+def fdt(ts): return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
 
-def ms_reveal(st, r, c):
-    if st['status'] != 'playing': return
-    if not (0 <= r < MS_SIZE and 0 <= c < MS_SIZE): return
-    if st['revealed'][r][c] or st['flagged'][r][c]: return
-    if st['board'][r][c] == -1:
-        st['revealed'][r][c] = True; st['status'] = 'lost'; return
-    stack = [(r, c)]
-    while stack:
-        r, c = stack.pop()
-        if not (0 <= r < MS_SIZE and 0 <= c < MS_SIZE): continue
-        if st['revealed'][r][c] or st['flagged'][r][c]: continue
-        if st['board'][r][c] == -1: continue
-        st['revealed'][r][c] = True
-        if st['board'][r][c] == 0:
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr or dc: stack.append((r+dr, c+dc))
-    if all(st['revealed'][r][c] for r in range(MS_SIZE) for c in range(MS_SIZE)
-           if st['board'][r][c] != -1): st['status'] = 'won'
 
-def ms_render(st):
-    text = {'won': '🏆 Поле очищено!', 'lost': '💥 Мина. Попробуйте снова.',
-            'playing': 'Нажимайте на клетки. 🚩 ставится повторным тапом.'}[st['status']]
-    return {
-        'game': 'minesweeper', 'size': MS_SIZE,
-        'board': ms_encode(st), 'status': st['status'],
-        'title': '💣 Сапёр', 'sub': f'{MS_SIZE}×{MS_SIZE} · {MS_MINES} мин',
-        'scorebar': [{'label': 'Статус',
-                      'value': {'playing': 'В игре', 'won': 'Победа', 'lost': 'Проигрыш'}[st['status']]}],
-        'text': text,
-        'buttons': [btn('🔄 Новая игра', 'ms:restart', True, True),
-                    btn('← В меню', 'menu', wide=True)]
-    }
+def fmin(sec):
+    m, s = divmod(max(0, int(sec)), 60)
+    return f"{m}:{s:02d}"
 
-def ms_handle(uid, data):
-    if uid not in GAME_STATES or GAME_STATES[uid]['game'] != 'minesweeper':
-        GAME_STATES[uid] = {'game': 'minesweeper', 'state': ms_init()}
-        bump(uid, 'minesweeper_games', 1)
-    st = GAME_STATES[uid]['state']
-    if data == 'ms:restart':
-        GAME_STATES[uid]['state'] = ms_init(); bump(uid, 'minesweeper_games', 1)
-    elif data.startswith('ms:r:'):
-        _, _, r, c = data.split(':'); r, c = int(r), int(c)
-        if st['flagged'][r][c]: st['flagged'][r][c] = False
-        elif st['revealed'][r][c]: st['flagged'][r][c] = True
-        else: ms_reveal(st, r, c)
-        if st['status'] == 'won': bump(uid, 'minesweeper_wins', 1)
-    return ms_render(GAME_STATES[uid]['state'])
 
-# ============================================================
-#  SNAKE
-# ============================================================
-def sn_spawn_food(snake):
-    occ = set(snake)
-    free = [(r, c) for r in range(SN_SIZE) for c in range(SN_SIZE) if (r, c) not in occ]
-    return random.choice(free) if free else (0, 0)
+def fleft(sec):
+    if sec <= 0:
+        return "истёк"
+    h, m = divmod(int(sec) // 60, 60)
+    return f"{h}ч {m:02d}м"
 
-def sn_init():
-    cx = cy = SN_SIZE // 2
-    snake = [(cx, cy), (cx, cy-1), (cx, cy-2)]
-    return {'snake': snake, 'dir': 'R', 'food': sn_spawn_food(snake),
-            'score': 0, 'status': 'playing'}
 
-def sn_encode(st):
-    grid = [['.']*SN_SIZE for _ in range(SN_SIZE)]
-    for i, (r, c) in enumerate(st['snake']):
-        if 0 <= r < SN_SIZE and 0 <= c < SN_SIZE:
-            grid[r][c] = 'H' if i == 0 else 'S'
-    fr, fc = st['food']; grid[fr][fc] = 'F'
-    return ''.join(''.join(row) for row in grid)
+def parse_dur(s):
+    m = re.fullmatch(r"(\d+)([smhd]?)", (s or "").lower())
+    if not m:
+        return None
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}[m.group(2)]
 
-def sn_step(st, d):
-    if st['status'] != 'playing': return
-    rev = {'U': 'D', 'D': 'U', 'L': 'R', 'R': 'L'}
-    if rev.get(st['dir']) == d: return
-    dr, dc = {'U': (-1, 0), 'D': (1, 0), 'L': (0, -1), 'R': (0, 1)}[d]
-    hr, hc = st['snake'][0]; nr, nc = hr+dr, hc+dc
-    if not (0 <= nr < SN_SIZE and 0 <= nc < SN_SIZE): st['status'] = 'lost'; return
-    if (nr, nc) in st['snake'][:-1]: st['status'] = 'lost'; return
-    st['snake'].insert(0, (nr, nc)); st['dir'] = d
-    if (nr, nc) == st['food']:
-        st['score'] += 1; st['food'] = sn_spawn_food(st['snake'])
-    else: st['snake'].pop()
 
-def sn_render(st):
-    if st['status'] == 'lost': text = f'💥 Столкновение. Счёт: {st["score"]}'
-    elif st['score'] == SN_SIZE*SN_SIZE - 3: text = '🏆 Победа! Поле заполнено.'
-    else: text = 'Управляйте кнопками. Каждый тап — один шаг.'
-    controls = [
-        btn('⬆️', 'sn:dir:U'), btn('⬅️', 'sn:dir:L'),
-        btn('➡️', 'sn:dir:R'), btn('⬇️', 'sn:dir:D'),
-    ] if st['status'] == 'playing' else []
-    return {
-        'game': 'snake', 'size': SN_SIZE,
-        'board': sn_encode(st), 'status': st['status'],
-        'title': '🐍 Змейка', 'sub': f'Поле {SN_SIZE}×{SN_SIZE}',
-        'scorebar': [{'label': 'Счёт', 'value': st['score']},
-                     {'label': 'Длина', 'value': len(st['snake'])}],
-        'text': text, 'controls_grid': controls,
-        'buttons': [btn('🔄 Новая игра', 'sn:restart', True, True),
-                    btn('← В меню', 'menu', wide=True)]
-    }
+def new_uid():
+    while True:
+        u = "".join(random.choices(string.ascii_uppercase + string.digits, k=8))
+        if any(c.isalpha() for c in u) and any(c.isdigit() for c in u) and not q1("SELECT 1 FROM users WHERE uid=?", u):
+            return u
 
-def sn_handle(uid, data):
-    if uid not in GAME_STATES or GAME_STATES[uid]['game'] != 'snake':
-        GAME_STATES[uid] = {'game': 'snake', 'state': sn_init()}; bump(uid, 'snake_games', 1)
-    st = GAME_STATES[uid]['state']
-    if data == 'sn:restart':
-        GAME_STATES[uid]['state'] = sn_init(); bump(uid, 'snake_games', 1)
-    elif data.startswith('sn:dir:'):
-        d = data[7:]
-        if d in ('U', 'D', 'L', 'R'):
-            sn_step(st, d)
-            if st['status'] == 'lost': bump(uid, 'snake_best', st['score'], 'max')
-    return sn_render(GAME_STATES[uid]['state'])
 
-# ============================================================
-#  FISHING
-# ============================================================
-def fi_init(): return {'total': 0, 'casts': 0, 'last': None}
+def handle_free(h, except_tg=0):
+    x = q1("SELECT tg_id FROM users WHERE lower(handle)=?", h.lower())
+    return (not x) or x["tg_id"] == except_tg
 
-def fi_cast(st):
-    r = random.random() * 100; cum = 0
-    for emoji, score, name, weight in FISH_LIST:
-        cum += weight
-        if r < cum:
-            st['total'] += score; st['casts'] += 1; st['last'] = (emoji, score, name)
-            return emoji, score, name
-    st['total'] += 1; st['casts'] += 1; st['last'] = ('🐟', 1, 'Окунь')
-    return '🐟', 1, 'Окунь'
 
-def fi_render(st):
-    if st['last']:
-        emoji, score, name = st['last']
-        text = f'Поймано: {emoji} {name} (+{score})'
-    else: text = 'Забросьте удочку — тапните «Заброс»!'
-    return {
-        'game': 'fishing', 'emoji': st['last'][0] if st['last'] else '🎣',
-        'title': '🎣 Рыбалка', 'sub': 'Поймайте самую редкую рыбу',
-        'scorebar': [{'label': 'Всего очков', 'value': st['total']},
-                     {'label': 'Забросов', 'value': st['casts']}],
-        'text': text,
-        'buttons': [btn('🎣 Заброс', 'fi:cast', True, True),
-                    btn('🔄 Сброс', 'fi:restart'),
-                    btn('← В меню', 'menu')]
-    }
+def new_handle():
+    """Случайный юз вида id12345678 (уникальный)."""
+    while True:
+        h = "id" + "".join(random.choices(string.digits, k=8))
+        if handle_free(h):
+            return h
 
-def fi_handle(uid, data):
-    if uid not in GAME_STATES or GAME_STATES[uid]['game'] != 'fishing':
-        GAME_STATES[uid] = {'game': 'fishing', 'state': fi_init()}
-    st = GAME_STATES[uid]['state']
-    if data == 'fi:restart': GAME_STATES[uid]['state'] = fi_init()
-    elif data == 'fi:cast':
-        _, score, _ = fi_cast(st)
-        bump(uid, 'fishing_games', 1); bump(uid, 'fishing_score', score)
-    return fi_render(GAME_STATES[uid]['state'])
 
-# ============================================================
-#  CASINO 777
-# ============================================================
-def ca_payout(reels, bet):
-    if reels[0] == reels[1] == reels[2]:
-        return bet * SLOT_PAYOUTS.get(reels[0], 3)
-    if reels[0] == reels[1] or reels[1] == reels[2] or reels[0] == reels[2]:
-        return bet * 2
-    return 0
+def handle_ok(h): return bool(HANDLE_RE.fullmatch(h or ""))
+def admin_handle_ok(h): return 1 <= len(h) <= 32 and not re.search(r"\s", h)
 
-def ca_render(st, uid):
-    coins = get_coins(uid)
-    if st['last'] is None: text = f'Ставка {SLOT_BET} 🪙. Соберите 3 одинаковых символа!'
-    elif st['last'] > 0: text = f'🎉 Выигрыш: +{fmt(st["last"])} 🪙'
-    else: text = f'😢 Не повезло, –{SLOT_BET} 🪙'
-    if coins < SLOT_BET: text += '\n\n⚠️ Монеты закончились. Нажмите «Пополнить».'
-    return {
-        'game': 'casino777', 'reels': st.get('reels', ['❓', '❓', '❓']),
-        'title': '🎰 777 Казино', 'sub': f'Ставка {SLOT_BET} 🪙',
-        'scorebar': [{'label': 'Монеты', 'value': fmt(coins)},
-                     {'label': 'Ставка', 'value': SLOT_BET}],
-        'text': text,
-        'buttons': [
-            btn('🎰 Крутить', 'ca:spin', True, True) if coins >= SLOT_BET else
-                btn('💎 Пополнить (+1000)', 'ca:refill', True, True),
-            btn('← В меню', 'menu', wide=True)
-        ]
-    }
 
-def ca_handle(uid, data):
-    if uid not in GAME_STATES or GAME_STATES[uid]['game'] != 'casino777':
-        GAME_STATES[uid] = {'game': 'casino777',
-                            'state': {'reels': ['❓', '❓', '❓'], 'last': None}}
-    st = GAME_STATES[uid]['state']
-    if data == 'ca:refill': set_coins(uid, get_coins(uid) + 1000)
-    elif data == 'ca:spin':
-        coins = get_coins(uid)
-        if coins < SLOT_BET: return ca_render(st, uid)
-        set_coins(uid, coins - SLOT_BET); bump(uid, 'casino_games', 1)
-        reels = [random.choice(SLOT_SYMBOLS) for _ in range(3)]
-        payout = ca_payout(reels, SLOT_BET)
-        if payout > 0:
-            set_coins(uid, get_coins(uid) + payout); bump(uid, 'casino_wins', 1)
-        st['reels'] = reels; st['last'] = payout
-    return ca_render(st, uid)
-
-# ============================================================
-#  TETRIS
-# ============================================================
-def tt_new_piece():
-    key = random.choice(list(TT_SHAPES.keys()))
-    return {'key': key, 'cells': TT_SHAPES[key], 'x': TT_W//2 - 1, 'y': 0}
-
-def tt_rotate(cells):
-    rotated = [(-c, r) for r, c in cells]
-    minr = min(r for r, c in rotated); minc = min(c for r, c in rotated)
-    return [(r-minr, c-minc) for r, c in rotated]
-
-def tt_fits(board, cells, x, y):
-    for r, c in cells:
-        nr, nc = y+r, x+c
-        if nr < 0 or nr >= TT_H or nc < 0 or nc >= TT_W: return False
-        if board[nr][nc] != '.': return False
-    return True
-
-def tt_clear_lines(board):
-    new_board = [row[:] for row in board if '.' in row]
-    cleared = TT_H - len(new_board)
-    for _ in range(cleared): new_board.insert(0, ['.']*TT_W)
-    return new_board, cleared
-
-def tt_spawn(st):
-    piece = tt_new_piece()
-    if not tt_fits(st['board'], piece['cells'], piece['x'], piece['y']):
-        st['status'] = 'lost'; return
-    st['piece'] = piece
-
-def tt_lock(st):
-    p = st['piece']
-    for r, c in p['cells']:
-        nr, nc = p['y']+r, p['x']+c
-        if 0 <= nr < TT_H and 0 <= nc < TT_W: st['board'][nr][nc] = p['key']
-    st['board'], cleared = tt_clear_lines(st['board'])
-    if cleared:
-        st['score'] += [0, 100, 300, 500, 800][cleared]; st['lines'] += cleared
-    tt_spawn(st)
-
-def tt_init():
-    st = {'board': [['.']*TT_W for _ in range(TT_H)],
-          'score': 0, 'lines': 0, 'status': 'playing', 'piece': None}
-    tt_spawn(st); return st
-
-def tt_encode(st):
-    grid = [row[:] for row in st['board']]
-    if st['piece'] and st['status'] == 'playing':
-        p = st['piece']
-        for r, c in p['cells']:
-            nr, nc = p['y']+r, p['x']+c
-            if 0 <= nr < TT_H and 0 <= nc < TT_W and grid[nr][nc] == '.':
-                grid[nr][nc] = p['key']
-    return ''.join(''.join(row) for row in grid)
-
-def tt_render(st):
-    text = ('Игра окончена. Счёт: ' + str(st['score'])) if st['status'] == 'lost' else \
-           'Управляйте кнопками. Собирайте линии!'
-    controls = [
-        btn('⬅️', 'tt:left'), btn('↻', 'tt:rotate'),
-        btn('⬇️', 'tt:drop'), btn('➡️', 'tt:right'),
-    ] if st['status'] == 'playing' else []
-    return {
-        'game': 'tetris', 'width': TT_W, 'height': TT_H,
-        'board': tt_encode(st), 'status': st['status'],
-        'title': '🧱 Тетрис', 'sub': f'{TT_W}×{TT_H}',
-        'scorebar': [{'label': 'Счёт', 'value': st['score']},
-                     {'label': 'Линии', 'value': st['lines']}],
-        'text': text, 'controls_grid': controls,
-        'buttons': [btn('🔄 Новая игра', 'tt:restart', True, True),
-                    btn('← В меню', 'menu', wide=True)]
-    }
-
-def tt_handle(uid, data):
-    if uid not in GAME_STATES or GAME_STATES[uid]['game'] != 'tetris':
-        GAME_STATES[uid] = {'game': 'tetris', 'state': tt_init()}; bump(uid, 'tetris_games', 1)
-    st = GAME_STATES[uid]['state']
-    if data == 'tt:restart':
-        GAME_STATES[uid]['state'] = tt_init(); bump(uid, 'tetris_games', 1)
-        return tt_render(GAME_STATES[uid]['state'])
-    if st['status'] != 'playing': return tt_render(st)
-    p = st['piece']
-    if data == 'tt:left':
-        if tt_fits(st['board'], p['cells'], p['x']-1, p['y']): p['x'] -= 1
-    elif data == 'tt:right':
-        if tt_fits(st['board'], p['cells'], p['x']+1, p['y']): p['x'] += 1
-    elif data == 'tt:rotate':
-        nc = tt_rotate(p['cells'])
-        if tt_fits(st['board'], nc, p['x'], p['y']): p['cells'] = nc
-    elif data == 'tt:drop':
-        if tt_fits(st['board'], p['cells'], p['x'], p['y']+1): p['y'] += 1
-        else:
-            tt_lock(st)
-            if st['status'] == 'lost':
-                bump(uid, 'tetris_best', st['score'], 'max')
-                bump(uid, 'tetris_lines', st['lines'])
-    return tt_render(st)
-
-# ============================================================
-#  Dispatcher
-# ============================================================
-def start_game(uid, game):
-    if game == 'minesweeper':
-        GAME_STATES[uid] = {'game': game, 'state': ms_init()}; bump(uid, 'minesweeper_games', 1)
-        return ms_render(GAME_STATES[uid]['state'])
-    if game == 'snake':
-        GAME_STATES[uid] = {'game': game, 'state': sn_init()}; bump(uid, 'snake_games', 1)
-        return sn_render(GAME_STATES[uid]['state'])
-    if game == 'fishing':
-        GAME_STATES[uid] = {'game': game, 'state': fi_init()}
-        return fi_render(GAME_STATES[uid]['state'])
-    if game == 'casino777':
-        GAME_STATES[uid] = {'game': game, 'state': {'reels': ['❓', '❓', '❓'], 'last': None}}
-        return ca_render(GAME_STATES[uid]['state'], uid)
-    if game == 'tetris':
-        GAME_STATES[uid] = {'game': game, 'state': tt_init()}; bump(uid, 'tetris_games', 1)
-        return tt_render(GAME_STATES[uid]['state'])
-    return menu_view(uid)
-
-async def widget_action(upd):
-    qid = upd['id']; u = upd['from']; uid = u['id']; data = upd.get('data', '')
-    ensure_user(u)
+def set_handle(tg, h):
+    """Ставит юз. Возвращает False, если он уже занят (проверка уникальности в БД)."""
     try:
-        if data.startswith('init:'):
-            target = data[5:]
-            out = start_game(uid, target[5:]) if target.startswith('game:') else menu_view(uid)
-        elif data == 'menu': GAME_STATES.pop(uid, None); out = menu_view(uid)
-        elif data.startswith('start:'): out = start_game(uid, data.split(':', 1)[1])
-        elif data.startswith('ms:'): out = ms_handle(uid, data)
-        elif data.startswith('sn:'): out = sn_handle(uid, data)
-        elif data.startswith('fi:'): out = fi_handle(uid, data)
-        elif data.startswith('ca:'): out = ca_handle(uid, data)
-        elif data.startswith('tt:'): out = tt_handle(uid, data)
-        elif data == 'show:rating':
-            out = {'title': '📊 Рейтинг', 'emoji': '📊',
-                   'sub': 'Таблица в чате',
-                   'text': 'Отправьте в чат:\n'
-                           '/reit — сводный рейтинг\n'
-                           '/reit snake · minesweeper · fishing\n'
-                           '/reit casino777 · tetris — по игре',
-                   'buttons': [btn('← В меню', 'menu', wide=True)]}
-        else: out = menu_view(uid)
-    except Exception as e:
-        logging.exception("widget error")
-        out = {'title': 'Ошибка', 'sub': str(e), 'buttons': [btn('← В меню', 'menu', True, True)]}
-    await answer_widget(qid, out)
+        ex("UPDATE users SET handle=? WHERE tg_id=?", h, tg)
+        return True
+    except sqlite3.IntegrityError:
+        return False
 
-# ============================================================
-#  Ratings & stats
-# ============================================================
-def _name(row):
-    if row['username']: return '@' + escape(row['username'])
-    return escape(row['first_name'] or '—')
 
-def build_rating(game=None):
-    with db() as c:
-        if game == 'minesweeper':
-            rows = c.execute("""SELECT u.username,u.first_name,g.minesweeper_wins w,g.minesweeper_games g
-                FROM game_stats g JOIN users u ON u.user_id=g.user_id WHERE g.minesweeper_games>0
-                ORDER BY g.minesweeper_wins DESC,g.minesweeper_games DESC LIMIT 15""").fetchall()
-            text = "💣 <b>Рейтинг · Сапёр</b>\n\n"
-            if not rows: return text + "Пока никто не играл."
-            for i, r in enumerate(rows, 1): text += f"{i}. {_name(r)} — {r['w']}/{r['g']} побед\n"
-            return text
-        if game == 'snake':
-            rows = c.execute("""SELECT u.username,u.first_name,g.snake_best v,g.snake_games g
-                FROM game_stats g JOIN users u ON u.user_id=g.user_id WHERE g.snake_best>0
-                ORDER BY g.snake_best DESC,g.snake_games DESC LIMIT 15""").fetchall()
-            text = "🐍 <b>Рейтинг · Змейка</b>\n\n"
-            if not rows: return text + "Пока никто не играл."
-            for i, r in enumerate(rows, 1): text += f"{i}. {_name(r)} — {r['v']} (за {r['g']} игр)\n"
-            return text
-        if game == 'fishing':
-            rows = c.execute("""SELECT u.username,u.first_name,g.fishing_score v,g.fishing_games g
-                FROM game_stats g JOIN users u ON u.user_id=g.user_id WHERE g.fishing_score>0
-                ORDER BY g.fishing_score DESC,g.fishing_games DESC LIMIT 15""").fetchall()
-            text = "🎣 <b>Рейтинг · Рыбалка</b>\n\n"
-            if not rows: return text + "Пока никто не играл."
-            for i, r in enumerate(rows, 1): text += f"{i}. {_name(r)} — {r['v']} очков\n"
-            return text
-        if game == 'casino777':
-            rows = c.execute("""SELECT u.username,u.first_name,g.casino_wins w,g.casino_games g
-                FROM game_stats g JOIN users u ON u.user_id=g.user_id WHERE g.casino_games>0
-                ORDER BY g.casino_wins DESC,g.casino_games DESC LIMIT 15""").fetchall()
-            text = "🎰 <b>Рейтинг · 777</b>\n\n"
-            if not rows: return text + "Пока никто не играл."
-            for i, r in enumerate(rows, 1): text += f"{i}. {_name(r)} — {r['w']}/{r['g']} выигрышей\n"
-            return text
-        if game == 'tetris':
-            rows = c.execute("""SELECT u.username,u.first_name,g.tetris_best v,g.tetris_lines l
-                FROM game_stats g JOIN users u ON u.user_id=g.user_id WHERE g.tetris_games>0
-                ORDER BY g.tetris_best DESC,g.tetris_lines DESC LIMIT 15""").fetchall()
-            text = "🧱 <b>Рейтинг · Тетрис</b>\n\n"
-            if not rows: return text + "Пока никто не играл."
-            for i, r in enumerate(rows, 1): text += f"{i}. {_name(r)} — счёт {r['v']}, {r['l']} линий\n"
-            return text
-        text = ("📊 <b>Рейтинг PikGame</b>\n\n"
-                "/reit minesweeper · snake · fishing · casino777 · tetris\n\n")
-        for key, title, order, val in [
-            ('minesweeper', '💣 Сапёр', 'g.minesweeper_wins DESC,g.minesweeper_games DESC', "g.minesweeper_wins||'/'||g.minesweeper_games"),
-            ('snake', '🐍 Змейка', 'g.snake_best DESC', 'g.snake_best'),
-            ('fishing', '🎣 Рыбалка', 'g.fishing_score DESC', 'g.fishing_score'),
-            ('tetris', '🧱 Тетрис', 'g.tetris_best DESC', 'g.tetris_best'),
-        ]:
-            top = c.execute(f"""SELECT u.username,u.first_name,{val} v FROM game_stats g
-                JOIN users u ON u.user_id=g.user_id WHERE g.{key}_games>0
-                ORDER BY {order} LIMIT 3""").fetchall()
-            text += f"<b>{title}</b>\n"
-            if not top: text += "— пока пусто\n\n"
-            else:
-                for i, r in enumerate(top, 1): text += f"  {i}. {_name(r)} — {r['v']}\n"
-                text += "\n"
-        return text
+def get_user(tg): return q1("SELECT * FROM users WHERE tg_id=?", tg)
 
-def build_stats():
-    with db() as c:
-        s = c.execute("""SELECT COUNT(*) u,
-            SUM(minesweeper_games) mg, SUM(minesweeper_wins) mw,
-            SUM(snake_games) sg, MAX(snake_best) sb,
-            SUM(fishing_games) fg, SUM(fishing_score) fs,
-            SUM(casino_games) cg, SUM(casino_wins) cw,
-            SUM(tetris_games) tg, SUM(tetris_lines) tl
-            FROM game_stats""").fetchone()
-    g = lambda k: s[k] or 0
-    return ("📊 <b>Статистика PikGame</b>\n\n"
-            f"👥 Игроков: {g('u')}\n\n"
-            f"💣 Сапёр: {g('mg')} партий · {g('mw')} побед\n"
-            f"🐍 Змейка: {g('sg')} партий · рекорд {g('sb')}\n"
-            f"🎣 Рыбалка: {g('fg')} забросов · {g('fs')} очков\n"
-            f"🎰 777: {g('cg')} вращений · {g('cw')} выигрышей\n"
-            f"🧱 Тетрис: {g('tg')} партий · {g('tl')} линий")
 
-# ============================================================
-#  Text handler
-# ============================================================
-async def handle_text(m):
-    u = m.get('from', {}); uid = u.get('id')
-    text = (m.get('text') or '').strip()
-    if not uid or not text: return
-    ensure_user(u)
-    chat_id = m['chat']['id']
+def make_user(tg, username=""):
+    ex("INSERT OR IGNORE INTO users(tg_id, uid, username, handle, created) VALUES(?,?,?,?,?)",
+       tg, new_uid(), username or "", new_handle(), now())
+    return get_user(tg)
 
-    if text.startswith('/start') or text.startswith('/play'):
-        parts = text.split(maxsplit=1)
-        if len(parts) > 1:
-            game = parts[1].strip().lower()
-            if game in GAME_NAMES: await send_game_widget(chat_id, chat_data=f'game:{game}')
-            else: await send_message(chat_id, f"Игра не найдена. Доступно: {', '.join(GAME_NAMES)}")
-        else: await send_game_widget(chat_id, chat_data='menu')
+
+def ensure_user(fu):
+    u = get_user(fu.id)
+    if not u:
+        return make_user(fu.id, fu.username)
+    if (fu.username or "") != u["username"]:
+        ex("UPDATE users SET username=? WHERE tg_id=?", fu.username or "", fu.id)
+        u = get_user(fu.id)
+    return u
+
+
+def _migrate_handles():
+    for x in q("SELECT tg_id FROM users WHERE handle='' OR handle IS NULL"):
+        set_handle(x["tg_id"], new_handle())
+
+
+_migrate_handles()
+
+
+def setu(tg, **kw):
+    ex("UPDATE users SET " + ",".join(f"{k}=?" for k in kw) + " WHERE tg_id=?", *kw.values(), tg)
+
+
+def incu(tg, col, n=1): ex(f"UPDATE users SET {col}={col}+? WHERE tg_id=?", n, tg)
+def is_prem(u): return u["premium_until"] > now()
+def is_admin(tg): return tg in ADMINS
+
+
+def is_staff(tg):
+    if tg in ADMINS:
+        return True
+    u = get_user(tg)
+    return bool(u and u["role"] == "mod" and not u["banned"])
+
+
+def staff_ids():
+    return set(ADMINS) | {r["tg_id"] for r in q("SELECT tg_id FROM users WHERE role='mod'")}
+
+
+def cfg(k):
+    x = q1("SELECT v FROM settings WHERE k=?", k)
+    return int(x["v"]) if x else DEFAULT_CFG[k]
+
+
+def cfg_set(k, v): ex("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", k, str(v))
+def prem_price(d): return cfg(f"p{d}")
+def handle_price(): return cfg("p_handle")
+
+
+def prem_line(u):
+    if not is_prem(u):
+        return "Не активен"
+    if u["premium_until"] >= PREM_FOREVER:
+        return "Активен (навсегда)"
+    return f"Активен (до {fdt(u['premium_until'])})"
+
+
+def add_premium(tg, days=None, forever=False):
+    u = get_user(tg)
+    if forever:
+        setu(tg, premium_until=PREM_FOREVER)
         return
+    base = max(now(), u["premium_until"]) if u["premium_until"] < PREM_FOREVER else PREM_FOREVER
+    setu(tg, premium_until=min(PREM_FOREVER, base + days * 86400))
 
-    if text.startswith('/reit'):
-        parts = text.split(maxsplit=1)
-        game = parts[1].strip().lower() if len(parts) > 1 else None
-        if game and game not in GAME_NAMES:
-            await send_message(chat_id, "Нет такой игры. Доступно: " + ', '.join(GAME_NAMES)); return
-        await send_message(chat_id, build_rating(game)); return
 
-    if text.startswith('/stats'):
-        if uid not in ADMINS: await send_message(chat_id, "Нет доступа."); return
-        await send_message(chat_id, build_stats()); return
+def reset_premium_features(tg):
+    """Платные настройки возвращаются к базовым (при истечении или снятии премиума)."""
+    setu(tg, auto_on=0, search_n=1, stats_on=1, show_handle=0)
 
-    if text.startswith('/cancel'): await send_message(chat_id, "Ок.")
 
-# ============================================================
-#  Polling
-# ============================================================
-async def poll():
-    global offset
+def parse_days(s):
+    """'30' -> 'd30', 'навсегда' -> 'premNever'."""
+    s = (s or "").strip().lower()
+    if s in ("навсегда", "forever", "never"):
+        return "premNever"
+    if s.isdigit() and int(s) > 0:
+        return f"d{int(s)}"
+    return None
+
+
+def apply_kind(tg, kind):
+    if kind == "premNever":
+        add_premium(tg, forever=True)
+        return
+    m = re.fullmatch(r"prem(\d+)m", kind)
+    if m:
+        add_premium(tg, days=30 * int(m.group(1)))
+        return
+    m = re.fullmatch(r"d(\d+)", kind)
+    if m:
+        add_premium(tg, days=int(m.group(1)))
+
+
+def kind_label(kind):
+    if kind == "premNever":
+        return "навсегда"
+    m = re.fullmatch(r"d(\d+)", kind)
+    if m:
+        return f"{m.group(1)} дн."
+    m = re.fullmatch(r"prem(\d+)m", kind)
+    return f"{m.group(1)} мес." if m else kind
+
+
+def squares(w): return " ".join(["🟥"] * w + ["🟩"] * (MAX_WARNS - w))
+def mute_text(u): return f"🚫 Вы заглушены до {fdt(u['muted_until'])}." if u["muted_until"] > now() else None
+
+
+def resolve(arg, create=True):
+    """Ищет пользователя: @тг_юзернейм, @юз, числовой TG ID, uid, юз."""
+    a = (arg or "").strip()
+    if not a:
+        return None
+    if a.startswith("@"):
+        a = a[1:].strip()
+        return (q1("SELECT * FROM users WHERE lower(username)=?", a.lower())
+                or q1("SELECT * FROM users WHERE lower(handle)=?", a.lower()))
+    if a.isdigit():
+        u = get_user(int(a))
+        if not u and create and len(a) >= 6:
+            u = make_user(int(a))
+        return u
+    return (q1("SELECT * FROM users WHERE uid=?", a.upper())
+            or q1("SELECT * FROM users WHERE lower(handle)=?", a.lower())
+            or q1("SELECT * FROM users WHERE lower(username)=?", a.lower()))
+
+
+def resolve_tg(arg):
+    """Только настоящий Telegram-юзернейм или TG ID."""
+    a = (arg or "").strip()
+    if a.startswith("@"):
+        return q1("SELECT * FROM users WHERE lower(username)=?", a[1:].lower())
+    if a.isdigit():
+        return get_user(int(a))
+    return None
+
+
+def uname(u): return f"@{u['username']}" if u["username"] else "—"
+
+
+def user_card(t):
+    return T("👤 <b>Пользователь</b>\n💾 ID: <code>{uid}</code>\nTG: <code>{tg}</code> · {un}\n🏷 Юз: @{hd_h}\n"
+             "💎 Премиум: {pr}\nНарушения — {sq_h} · страйков: {st}\n"
+             "Бан: {bn} · Мут: {mu}\nРоль: {ro}\nСообщений — {m} · Постов — {p} · Диалогов — {d}\n"
+             "👍🏻 — {l} · 👎🏻 — {dl}",
+             uid=t["uid"], tg=t["tg_id"], un=uname(t), hd_h=esc(t["handle"] or "—"), pr=prem_line(t),
+             sq_h=squares(t["warns"]), st=t["strikes"],
+             bn="да — " + t["ban_reason"] if t["banned"] else "нет",
+             mu=fdt(t["muted_until"]) if t["muted_until"] > now() else "нет",
+             ro="модератор" if t["role"] == "mod" else ("админ" if t["tg_id"] in ADMINS else "пользователь"),
+             m=t["msgs"], p=t["posts_cnt"], d=t["dialogs_cnt"], l=t["likes"], dl=t["dislikes"])
+
+
+# ====================== РЕФЕРАЛЫ (данные) ======================
+def ref_count(tg, since=0, until=0):
+    sql = "SELECT COUNT(*) FROM referrals WHERE inviter=? AND counted=1 AND counted_ts>=?"
+    a = [tg, since]
+    if until:
+        sql += " AND counted_ts<=?"
+        a.append(until)
+    return q1(sql, *a)[0]
+
+
+def register_ref(u, arg):
+    if not arg.startswith("ref_"):
+        return
+    inv = q1("SELECT * FROM users WHERE uid=?", arg[4:].upper())
+    if not inv or inv["tg_id"] == u["tg_id"]:
+        return
+    if u["captcha_ok"] or u["tg_id"] in ADMINS:
+        return
+    ex("INSERT OR IGNORE INTO referrals(inviter, invited, ts) VALUES(?,?,?)", inv["tg_id"], u["tg_id"], now())
+
+
+async def credit_referral(tg):
+    row = q1("SELECT * FROM referrals WHERE invited=? AND counted=0", tg)
+    if not row:
+        return
+    ex("UPDATE referrals SET counted=1, counted_ts=? WHERE id=?", now(), row["id"])
+    await notify(row["inviter"], T("👤 <b>Новый реферал!</b>\n\nПо вашей ссылке зарегистрировался пользователь и прошёл капчу.\n\n"
+                                   "Вы пригласили: {c}", c=ref_count(row["inviter"])))
+
+
+# ====================== БОТ / FSM ======================
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+r = Router()
+log = logging.getLogger("anonbit")
+
+
+class S(StatesGroup):
+    support = State(); promo = State(); anon = State(); letter = State()
+    adm = State(); reply = State(); importbd = State(); ap = State(); handle_in = State()
+    gw_title = State(); gw_need = State(); gw_modal = State(); gw_confirm = State()
+
+
+ANON_CD, MASS = {}, {}
+CAPTCHAS = {}
+
+
+def put_draft(tg, ct, text, fid, mid, extra):
+    ex("INSERT OR REPLACE INTO drafts VALUES(?,?,?,?,?,?)", tg, ct, text, fid, ",".join(map(str, extra)), mid)
+
+
+def pop_draft(tg):
+    x = q1("SELECT * FROM drafts WHERE tg_id=?", tg)
+    if not x:
+        return None
+    ex("DELETE FROM drafts WHERE tg_id=?", tg)
+    return {"ct": x["ctype"], "text": x["text"], "fid": x["file_id"], "mid": x["mid"],
+            "extra": [int(i) for i in x["extra"].split(",") if i]}
+
+
+class SqliteStorage(BaseStorage):
+    @staticmethod
+    def _k(key: StorageKey): return f"{key.bot_id}:{key.chat_id}:{key.user_id}:{key.thread_id}:{key.destiny}"
+    async def set_state(self, key, state=None):
+        st = state.state if isinstance(state, State) else state
+        ex("INSERT INTO fsm(k,state,data) VALUES(?,?,'{}') ON CONFLICT(k) DO UPDATE SET state=excluded.state", self._k(key), st)
+    async def get_state(self, key):
+        x = q1("SELECT state FROM fsm WHERE k=?", self._k(key))
+        return x["state"] if x else None
+    async def set_data(self, key, data):
+        ex("INSERT INTO fsm(k,state,data) VALUES(?,NULL,?) ON CONFLICT(k) DO UPDATE SET data=excluded.data", self._k(key), json.dumps(data))
+    async def get_data(self, key):
+        x = q1("SELECT data FROM fsm WHERE k=?", self._k(key))
+        return json.loads(x["data"]) if x and x["data"] else {}
+    async def close(self): pass
+
+
+class Staff(Filter):
+    async def __call__(self, ev): return bool(ev.from_user and is_staff(ev.from_user.id))
+
+
+class Admin(Filter):
+    async def __call__(self, ev): return bool(ev.from_user and is_admin(ev.from_user.id))
+
+
+# ====================== ХЕЛПЕРЫ UI ======================
+def track(chat, mid, kind="menu"):
+    ex("INSERT OR REPLACE INTO tracked VALUES(?,?,?,?)", chat, mid, now(), kind)
+
+
+async def safe_edit(chat, mid, text, kb=None):
+    try:
+        await bot.edit_message_text(text, chat_id=chat, message_id=mid, reply_markup=kb)
+        return True
+    except TelegramBadRequest as e:
+        s = str(e)
+        if "not modified" in s:
+            return True
+        if "no text in the message" in s:
+            try:
+                await bot.edit_message_caption(chat_id=chat, message_id=mid, caption=text, reply_markup=kb)
+                return True
+            except TelegramAPIError:
+                return False
+        return False
+    except TelegramAPIError:
+        return False
+
+
+async def set_kb(chat, mid, kb):
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=kb)
+    except TelegramAPIError:
+        pass
+
+
+async def del_msg(chat, mid):
+    try:
+        await bot.delete_message(chat, mid)
+    except TelegramAPIError:
+        pass
+    ex("DELETE FROM tracked WHERE chat_id=? AND msg_id=?", chat, mid)
+
+
+async def _later(chat, mid, sec):
+    await asyncio.sleep(sec)
+    await del_msg(chat, mid)
+
+
+def del_later(chat, mid, sec): asyncio.create_task(_later(chat, mid, sec))
+
+
+async def tmp(chat, text, sec=4):
+    try:
+        m = await bot.send_message(chat, P(text))
+        del_later(chat, m.message_id, sec)
+    except TelegramAPIError:
+        pass
+
+
+async def show(cb, text, kb):
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not await safe_edit(chat, mid, text, kb):
+        m = await bot.send_message(chat, text, reply_markup=kb)
+        mid = m.message_id
+    old = q1("SELECT kind FROM tracked WHERE chat_id=? AND msg_id=?", chat, mid)
+    track(chat, mid, "main" if old and old["kind"] == "main" else "menu")
+
+
+def plain_kb(kb):
+    if not isinstance(kb, InlineKeyboardMarkup):
+        return kb
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=b.text, callback_data=b.callback_data) for b in row if b.callback_data]
+        for row in kb.inline_keyboard])
+
+
+async def send_menu(chat, text, kb=None):
+    try:
+        return await bot.send_message(chat, text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        log.warning("Меню отклонено Telegram (%s) — повтор без оформления кнопок", e)
+    try:
+        return await bot.send_message(chat, text, reply_markup=plain_kb(kb))
+    except TelegramBadRequest as e:
+        log.warning("Меню отклонено повторно (%s) — повтор без премиум-эмодзи", e)
+    return await bot.send_message(chat, re.sub(r"</?tg-emoji[^>]*>", "", text), reply_markup=plain_kb(kb))
+
+
+async def notify(tg, text, kb=None):
+    try:
+        await bot.send_message(tg, text, reply_markup=kb)
+        return True
+    except (TelegramForbiddenError, TelegramBadRequest):
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", tg)
+        ex("INSERT INTO pending(user_id, text) VALUES(?,?)", tg, text)
+        return False
+    except TelegramAPIError:
+        return False
+
+
+async def drop_reply_kb(tg):
+    """Убирает старую нижнюю клавиатуру у пользователей, которые её ещё видят."""
+    try:
+        m = await bot.send_message(tg, "\u2060", reply_markup=ReplyKeyboardRemove(), disable_notification=True)
+        await del_msg(tg, m.message_id)
+    except TelegramAPIError:
+        pass
+
+
+# ====================== КАПЧА ======================
+def captcha_kb(emojis, target_idx):
+    rows = []
+    for i in range(0, 9, 3):
+        rows.append([B(emojis[j], f"cap:{target_idx}:{j}") for j in range(i, i + 3)])
+    return KB(rows)
+
+
+def needs_captcha(u):
+    return (not u["captcha_ok"]) and u["tg_id"] not in ADMINS
+
+
+async def send_captcha(tg):
+    u = get_user(tg)
+    if not u:
+        return
+    if u["captcha_deadline"] and u["captcha_deadline"] < now():
+        await do_ban(tg, "Капча не пройдена за 12 часов")
+        return
+    if not u["captcha_deadline"]:
+        setu(tg, captcha_deadline=now() + CAPTCHA_TTL, captcha_attempts=0)
+        u = get_user(tg)
+    emojis = random.sample(CAPTCHA_EMOJIS, 9)
+    target_idx = random.randint(0, 8)
+    target = emojis[target_idx]
+    remaining = max(0, u["captcha_deadline"] - now())
+    hrs, mins = remaining // 3600, (remaining % 3600) // 60
+    left = MAX_CAPTCHA_ATTEMPTS - u["captcha_attempts"]
+    text = T("🤖 <b>Проверка на робота</b>\n\nНажмите на эмодзи: {e}\n\n"
+             "⏱ Осталось: {h}ч {mm}м\n🎯 Попыток: {l}/{m}",
+             e=target, h=hrs, mm=mins, l=left, m=MAX_CAPTCHA_ATTEMPTS)
+    m = await bot.send_message(tg, text, reply_markup=captcha_kb(emojis, target_idx))
+    track(tg, m.message_id, "menu")
+    CAPTCHAS[tg] = {"emojis": emojis, "idx": target_idx, "mid": m.message_id}
+
+
+@r.callback_query(F.data.startswith("cap:"))
+async def cap_click(cb: CallbackQuery, state: FSMContext):
+    tg = cb.from_user.id
+    try:
+        _, target_idx_s, chosen_s = cb.data.split(":")
+        target_idx, chosen = int(target_idx_s), int(chosen_s)
+    except ValueError:
+        return await cb.answer("Ошибка", show_alert=True)
+    u = get_user(tg)
+    if not u:
+        return await cb.answer("Ошибка", show_alert=True)
+    if u["captcha_ok"] or tg in ADMINS:
+        await del_msg(tg, cb.message.message_id)
+        return await cb.answer("Вы уже прошли капчу")
+    if u["captcha_deadline"] and u["captcha_deadline"] < now():
+        await del_msg(tg, cb.message.message_id)
+        await do_ban(tg, "Капча не пройдена за 12 часов")
+        return await cb.answer("❌ Время вышло. Вы забанены.", show_alert=True)
+    await del_msg(tg, cb.message.message_id)
+    if chosen == target_idx:
+        setu(tg, captcha_ok=1, captcha_deadline=0, captcha_attempts=0)
+        await cb.answer("✅ Капча пройдена!")
+        await credit_referral(tg)
+        await drop_reply_kb(tg)
+        await send_main(tg)
+    else:
+        attempts = u["captcha_attempts"] + 1
+        setu(tg, captcha_attempts=attempts)
+        if attempts >= MAX_CAPTCHA_ATTEMPTS:
+            await do_ban(tg, "Капча не пройдена (все попытки исчерпаны)")
+            await cb.answer("❌ Неверно. Вы забанены.", show_alert=True)
+        else:
+            await cb.answer(f"❌ Неверно. Осталось попыток: {MAX_CAPTCHA_ATTEMPTS - attempts}")
+            await send_captcha(tg)
+
+
+# ====================== ВИДЫ МЕНЮ ======================
+MAIN_TXT = """Приветствую вас в AnonBit!
+
+Пишешь пост — его видят другие анонимы. Если кому-то интересно, он подключается, и вы начинаете приватный диалог один на один.
+
+💬 <b>Как написать пост</b>
+
+1. Убедись, что ты не в диалоге.
+2. Отправь текст боту — он опубликует его для других после нажатия кнопки.
+
+💭 <b>О чём писать</b>
+
+О чём угодно, но не забывай про правила.
+
+Как найти чужие посты? Нажми кнопку «Поиск постов»."""
+
+RULES_TXT = """⚠️ <b>Правила</b>
+
+Все обязаны соблюдать их в постах и в чатах.
+
+1️⃣ <b>Запрещена реклама</b>
+
+Никакой рекламы в постах, юзернеймах.
+
+2️⃣ <b>Без 18+</b>
+
+Контент для взрослых (эротика, порнография, интим) полностью исключён.
+
+3️⃣ <b>Без личных данных</b>
+
+Запрещено передавать чужие ФИО, адреса, номера, переписки, фото документов и любую приватную информацию.
+
+4️⃣ <b>Без оскорблений и религии</b>
+
+Никаких унижений, травли, разжигания вражды и оскорблений чувств верующих.
+
+5️⃣ <b>Без мусора и спама</b>
+
+Не принимаются бессмысленные файлы, вирусы, дубликаты и нерелевантный шум.
+
+6️⃣ <b>Чистота и безопасность</b>
+
+Контент должен быть законным
+
+За каждое нарушение выдаётся предупреждение, всего их 5 у каждого. После того как они закончатся пользователь отправляется в вечный бан. Администраторы также могут в какие-то праздники или значимые дни сбрасывать все предупреждения."""
+
+
+def v_main(tg):
+    rows = [[B("Профиль", "m:profile", G, "user"), B("Промокод", "m:promo", G, "rocket")],
+            [B("Правила", "m:rules", BL, "warn"), B("Настройки", "m:settings", BL, "gear")],
+            [B("Премиум", "m:prem", BL, "gem"), B("Рефералы", "m:ref", BL, "user")],
+            [B("Поиск постов", "srch", G, "search")]]
+    if is_staff(tg):
+        rows.append([B("Запросы", "m:req", G, "agent")])
+    if is_admin(tg):
+        rows.append([B("Админ-панель", "m:adm", G, "gear")])
+    btns = []
+    for g in q("SELECT * FROM giveaways WHERE status='active' ORDER BY id"):
+        mine = q1("SELECT 1 FROM giveaway_users WHERE gid=? AND user_id=?", g["id"], tg)
+        btns.append(B(g["title"], f"gw:{g['id']}", G if mine else BL, g["icon"] or None))
+    for i in range(0, len(btns), 2):
+        rows.append(btns[i:i + 2])
+    return P(MAIN_TXT), KB(rows)
+
+
+def v_admin():
+    t = P("🛠 <b>Админ-панель</b>\n\nВсе админ-команды теперь здесь. Выберите раздел.")
+    rows = [[B("Розыгрыши", "ad:gw_list", BL, "medal"), B("Новый розыгрыш", "ad:gw_new", G, "gem")],
+            [B("Промокоды", "a:promo", BL, "rocket"), B("Премиум", "a:prem", BL, "gem")],
+            [B("Модераторы", "a:mods", BL, "agent"), B("Юзы", "a:users", BL, "card")],
+            [B("Цены", "a:prices", BL, "money"), B("Статистика", "a:stats", BL, "card")],
+            [B("Сброс предупреждений", "ap:reset_warns", R, "warn"), B("Очистка", "a:clean", R, "cross")],
+            [B("Бэкап базы", "ad:backup", BL, "save"), B("Импорт базы", "ad:import", BL, "card")],
+            [B("Команды модераторов", "ad:cmds", BL, "search")],
+            BACK("m:main")]
+    return t, KB(rows)
+
+
+ADMIN_FORMS = {
+    "promo_new": "🚀 Новый промокод одной строкой:\nКОД | дней (или «навсегда») | использований | кому (@юз/ID или «-» — всем)\n\nПример: <code>SUMMER | 30 | 10 | -</code>",
+    "promo_del": "Введите код промокода для удаления.",
+    "prem_give": "💎 Выдать премиум одной строкой:\nюз или ID | дней (или «навсегда»)\n\nПример: <code>@id27737468 | 30</code>",
+    "prem_take": "Юз или ID, у которого снять премиум.",
+    "mod_give": "👑 Юз или ID пользователя, которому выдать модерку.",
+    "mod_take": "Юз или ID, у которого забрать модерку.",
+    "set_username": "🏷 Поменять юз одной строкой:\n@тг_юзернейм новый_юз\n\nНовый юз может быть любым: от 1 символа, цифры, русские буквы.",
+    "set_random": "🎲 @тг_юзернейм или @юз (или ID) пользователя, которому поставить случайный юз вида @idXXXXXXXX.",
+    "stats_user": "Юз или ID пользователя.",
+    "reset_warns": "🎉 Текст уведомления для всех (или «-» — стандартный).",
+    "importdir": "Путь к папке на сервере (внутри db.txt и папка media).",
+    "price:30": "Новая цена премиума на 1 месяц, в TgStars (число).",
+    "price:60": "Новая цена премиума на 2 месяца, в TgStars (число).",
+    "price:90": "Новая цена премиума на 3 месяца, в TgStars (число).",
+    "price:handle": "Новая цена смены юза, в TgStars (число).",
+}
+
+
+def v_admin_sub(name):
+    if name == "promo":
+        return P("🚀 <b>Промокоды</b>\n\nПромокод можно сделать для всех или привязать к конкретному юзу."), KB([
+            [B("Создать", "ap:promo_new", G, "rocket"), B("Список", "ad:promo_list", BL, "card")],
+            [B("Удалить", "ap:promo_del", R, "cross")], BACK("a:main")])
+    if name == "prem":
+        return P("💎 <b>Премиум</b>"), KB([
+            [B("Выдать", "ap:prem_give", G, "gem"), B("Снять", "ap:prem_take", R, "cross")], BACK("a:main")])
+    if name == "mods":
+        return P("👑 <b>Модераторы</b>"), KB([
+            [B("Выдать модерку", "ap:mod_give", G, "agent"), B("Забрать модерку", "ap:mod_take", R, "cross")], BACK("a:main")])
+    if name == "users":
+        return P("🏷 <b>Юзы</b>\n\nЮз — внутренний ник пользователя, он уникален."), KB([
+            [B("Поменять юз", "ap:set_username", BL, "card")],
+            [B("Случайный юз", "ap:set_random", BL, "card")],
+            [B("Статистика пользователя", "ap:stats_user", BL, "user")], BACK("a:main")])
+    if name == "prices":
+        return P("💰 <b>Цены</b>\n\nНажмите, чтобы изменить цену."), KB([
+            [B(f"Премиум 1 мес — {prem_price(30)} ⭐", "ap:price:30", BL, "gem")],
+            [B(f"Премиум 2 мес — {prem_price(60)} ⭐", "ap:price:60", BL, "gem")],
+            [B(f"Премиум 3 мес — {prem_price(90)} ⭐", "ap:price:90", BL, "gem")],
+            [B(f"Смена юза — {handle_price()} ⭐", "ap:price:handle", BL, "card")], BACK("a:main")])
+    if name == "stats":
+        return P("📊 <b>Статистика</b>"), KB([
+            [B("Бота", "ad:stats", BL, "card"), B("Пользователя", "ap:stats_user", BL, "user")], BACK("a:main")])
+    if name == "clean":
+        return P("🧹 <b>Очистка</b>"), KB([
+            [B("Удалить все посты", "ad:clean_media", R, "cross")],
+            [B("Очистить подписки и нарушения", "ad:clean_data", R, "cross")], BACK("a:main")])
+    return None, None
+
+
+def toggle_btn(cb, on):
+    return B("Включено" if on else "Выключено", cb, G if on else R, "ok" if on else "cross")
+
+
+def v_profile(tg):
+    u = get_user(tg)
+    t = T("👤 <b>Профиль</b>\n\n🏷 Юз: @{h_h}\n💾 ID: <code>{uid}</code>\n💎 Премиум: {pr}\n\n"
+          "Нарушения — {sq}\n\nПоказывать юз в постах: {sh}\n"
+          "<i>Показ юза в постах — только с премиумом.</i>",
+          h_h=esc(u["handle"] or "—"), uid=u["uid"], pr=prem_line(u), sq=squares(u["warns"]),
+          sh="включено" if u["show_handle"] else "выключено")
+    return t, KB([[B(f"Сменить юз — {handle_price()} ⭐", "hd:change", BL, "card")],
+                  [toggle_btn("hd:show", u["show_handle"])],
+                  BACK("m:main")])
+
+
+def v_settings():
+    t = P("⚙️ Выберите кнопку и настройте все под себя. Некоторые настройки доступны только с премиумом или немного ограничены.")
+    return t, KB([[B("Поддержка", "s:support", BL, "agent")], [B("Анонимные сообщения", "s:anon", BL, "bell")],
+                  [B("Авто. получение постов", "s:auto", BL, "mail")],
+                  [B("Поиск", "s:search", BL, "search")],
+                  [B("Статистика", "s:stats", BL, "card")], BACK("m:main")])
+
+
+def v_anon(u):
+    t = P("🔔 <b>Анонимные сообщения</b>\n\nВы можете выключить или включить получение сообщений под вашим постом. По умолчанию включено.")
+    return t, KB([[toggle_btn("t:anon", u["anon_on"])], BACK("m:settings")])
+
+
+def v_auto(u):
+    t = P("✉️ <b>Авто. получение постов</b>\n\nКогда кто-то выложил пост, он придёт вам автоматически, без поиска. "
+          "Доступно с премиумом, по умолчанию выключено.")
+    return t, KB([[toggle_btn("t:auto", u["auto_on"])], BACK("m:settings")])
+
+
+def v_prem():
+    t = P("💎 Получите премиум возможности в боте. Такие как:\n\n<blockquote>"
+          "1️⃣ Поиск по двум постам сразу\n\n2️⃣ Пост держится 16 часов\n\n3️⃣ Эксклюзивный значок в посте\n\n"
+          "4️⃣ Публикация медиа, музыки, голосовых и прочее. Кроме файлов, опросов, геопозиций и прочего.\n\n"
+          "5️⃣ Возможность отключить вашу статистику под вашим постом\n\n"
+          "6️⃣ Возможность получать посты сразу после публикации</blockquote>")
+    rows = [[B(f"Купить за {prem_price(d)} TgStars - {d // 30}мес", f"buy:{d}", BL, "gem")] for d in PREM_DAYS]
+    return t, KB(rows + [BACK("m:main")])
+
+
+def v_search(u):
+    n = 2 if (u["search_n"] == 2 and is_prem(u)) else 1
+    t = P("🔍 <b>Поиск постов</b>\n\nВы можете выбрать количество получаемых постов при поиске. Без премиума 1, с премиумом 2.")
+    return t, KB([[B("пост", "sn:1", G if n == 1 else BL, "n1"), B("поста", "sn:2", G if n == 2 else BL, "n2")],
+                  BACK("m:settings")])
+
+
+def v_stats(u):
+    t = T("🪪 <b>Статистика пользователя</b>\n\nСообщений — {m}\nПостов — {p}\nДиалогов — {d}\n\n"
+          "Ваши оценки (так пользователи оценили вас. Каждый пользователь может сделать это один раз)\n\n"
+          "👍🏻 — {l}\n👎🏻 — {dl}\n\nПоказывать оценки под постом:",
+          m=f"{u['msgs']:,}", p=f"{u['posts_cnt']:,}", d=f"{u['dialogs_cnt']:,}", l=f"{u['likes']:,}", dl=f"{u['dislikes']:,}")
+    return t, KB([[toggle_btn("t:stats", u["stats_on"])], BACK("m:settings")])
+
+
+async def v_ref(tg):
+    u = get_user(tg)
+    me = await bot.me()
+    link = f"https://t.me/{me.username}?start=ref_{u['uid']}"
+    head = f'<tg-emoji emoji-id="{REF_EMOJI_ID}">5️⃣</tg-emoji> '
+    t = head + T("<b>Реферальная система</b>\n\nВы пригласили: {c}\n\nВаша ссылка: {l_h}\n\n"
+                 "⚠️ Пользователь будет засчитан только если пройдёт капчу",
+                 c=ref_count(tg), l_h=f"<code>{esc(link)}</code>")
+    return t, KB([BACK("m:main")])
+
+
+# ====================== /start ======================
+async def send_main(tg):
+    for t in q("SELECT msg_id FROM tracked WHERE chat_id=? AND kind='main'", tg):
+        await del_msg(tg, t["msg_id"])
+    text, kb = v_main(tg)
+    sent = await send_menu(tg, text, kb)
+    track(tg, sent.message_id, "main")
+
+
+@r.message(CommandStart())
+async def cmd_start(m: Message, state: FSMContext):
+    try:
+        await _start(m, state)
+    except Exception:
+        log.exception("/start: ошибка")
+        try:
+            await bot.send_message(m.from_user.id, "⚠️ Не удалось открыть меню. Отправьте /start ещё раз через минуту.")
+        except TelegramAPIError:
+            pass
+
+
+async def _start(m: Message, state: FSMContext):
+    await state.clear()
+    tg = m.from_user.id
+    start_arg = ((m.text or "").split(maxsplit=1) + [""])[1].strip()
+    ex("UPDATE users SET blocked=0 WHERE tg_id=?", tg)
+    for p in q("SELECT * FROM pending WHERE user_id=?", tg):
+        try:
+            await bot.send_message(tg, p["text"])
+        except TelegramAPIError:
+            pass
+    ex("DELETE FROM pending WHERE user_id=?", tg)
+    u = get_user(tg) or make_user(tg, m.from_user.username)
+    try:
+        register_ref(u, start_arg)
+    except Exception:
+        log.exception("register_ref")
+    if needs_captcha(u):
+        return await send_captcha(tg)
+    await drop_reply_kb(tg)
+    await send_main(tg)
+    d = active_dialog(tg)
+    if d:
+        await bot.send_message(tg, P(QUICK_TXT), reply_markup=quick_kb(d["id"]))
+
+
+@r.message(Command("cancel"))
+async def cmd_cancel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Отменено.")
+
+
+# ====================== КОМАНДЫ МОДЕРАТОРОВ ======================
+HELP_MOD = """<b>Команды модераторов</b>
+(вместо USER_ID — Telegram ID, @юзернейм или юз/ID из профиля)
+
+/help — все команды
+/report_list — открытые жалобы
+/warn USER_ID причина — предупреждение
+/unwarn USER_ID — снять предупреждение
+/strike USER_ID причина — страйк (предупреждение + удаление поста + мут 24ч)
+/unstrike USER_ID — снять страйк
+/ban USER_ID причина — бан
+/unban USER_ID — разбан
+/mute USER_ID время [причина] — заглушить (30m / 2h / 1d)
+/unmute USER_ID — снять мут
+/delpost USER_ID [причина] — удалить пост
+/user_info USER_ID — информация о пользователе
+/m USER_ID текст — сообщение человеку
+/m текст — сообщение всем (с предпросмотром и отменой)"""
+
+NOUSER = "❌ Пользователь не найден. Если он ещё не запускал бота — используйте числовой Telegram ID."
+
+
+def parse_target(command: CommandObject):
+    a = (command.args or "").split(maxsplit=1)
+    if not a:
+        return None, ""
+    return resolve(a[0]), (a[1] if len(a) > 1 else "")
+
+
+@r.message(Command("help"), Staff())
+async def c_help(m: Message):
+    extra = "\n\n/admin — админ-панель (все админ-команды кнопками)" if is_admin(m.from_user.id) else ""
+    await m.answer(HELP_MOD + extra)
+
+
+@r.message(Command("warn"), Staff())
+async def c_warn(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("w", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("strike"), Staff())
+async def c_strike(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("s", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("ban"), Staff())
+async def c_ban(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("b", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("delpost"), Staff())
+async def c_delpost(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("dp", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("unwarn"), Staff())
+async def c_unwarn(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], warns=max(0, t["warns"] - 1))
+    await m.answer(f"✅ Предупреждение снято. Нарушения: {max(0, t['warns'] - 1)}/{MAX_WARNS}")
+
+
+@r.message(Command("unstrike"), Staff())
+async def c_unstrike(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    if t["strikes"] > 0:
+        setu(t["tg_id"], strikes=t["strikes"] - 1, warns=max(0, t["warns"] - 1))
+    await m.answer("✅ Страйк снят.")
+
+
+@r.message(Command("unban"), Staff())
+async def c_unban(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], banned=0, ban_reason="", warns=min(t["warns"], MAX_WARNS - 1))
+    await notify(t["tg_id"], P("✅ Вы разблокированы. Соблюдайте правила."))
+    await m.answer("✅ Разбанен.")
+
+
+@r.message(Command("mute"), Staff())
+async def c_mute(m: Message, command: CommandObject):
+    t, rest = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    dur_s, _, reason = rest.partition(" ")
+    dur = parse_dur(dur_s)
+    if not dur:
+        return await m.answer("Использование: /mute USER_ID время (30m / 2h / 1d) [причина]")
+    until = now() + dur
+    setu(t["tg_id"], muted_until=until)
+    await notify(t["tg_id"], T("🔇 Вы заглушены до {d}.\n{r_h}", d=fdt(until),
+                               r_h=f"<blockquote>{esc(reason)}</blockquote>" if reason else ""))
+    await m.answer(f"✅ Мут до {fdt(until)}")
+
+
+@r.message(Command("unmute"), Staff())
+async def c_unmute(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], muted_until=0)
+    await m.answer("✅ Мут снят.")
+
+
+@r.message(Command("user_info"), Staff())
+async def c_uinfo(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    await m.answer(user_card(t) if t else NOUSER)
+
+
+@r.message(Command("report_list"), Staff())
+async def c_rlist(m: Message):
+    rows = q("SELECT * FROM reports WHERE status='open' ORDER BY id DESC LIMIT 30")
+    if not rows:
+        return await m.answer(P("✅ Открытых жалоб нет."))
+    lines = [P("⚠️ <b>Открытые жалобы</b>\n")] + [
+        f"#{x['id']} · {esc(x['reason'])} · на {esc(get_user(x['target'])['uid'])} · {fdt(x['created'])}" for x in rows]
+    await m.answer("\n".join(lines), reply_markup=KB([[B(f"Открыть #{x['id']}", f"ar:o:{x['id']}", BL, "warn")] for x in rows[:10]]))
+
+
+@r.message(Command("m"), Staff())
+async def c_m(m: Message, command: CommandObject):
+    args = (command.args or "").strip()
+    if not args:
+        return await m.answer("Использование: /m USER_ID текст — человеку, /m текст — всем")
+    first, _, rest = args.partition(" ")
+    target = resolve(first) if rest else None
+    if target:
+        text, ids, label = rest, [target["tg_id"]], f"{target['uid']} ({target['tg_id']})"
+    else:
+        text, ids, label = args, None, "ВСЕМ пользователям"
+    tok = secrets.token_hex(4)
+    MASS[tok] = {"text": text, "ids": ids, "sent": []}
+    await m.answer(T("📣 <b>Предпросмотр</b>\nПолучатели: {l}\n\n{t}", l=label, t=text),
+                   reply_markup=KB([[B("Отправить", f"mc:ok:{tok}", G, "ok"), B("Отмена", f"mc:x:{tok}", R, "cross")]]))
+
+
+@r.callback_query(F.data.startswith("mc:"), Staff())
+async def mc(cb: CallbackQuery):
+    _, act, tok = cb.data.split(":")
+    d = MASS.get(tok)
+    if not d:
+        return await cb.answer("Устарело", show_alert=True)
+    if act == "x":
+        MASS.pop(tok, None)
+        await cb.message.edit_text("Отменено.")
+    elif act == "ok" and not d["sent"]:
+        await cb.message.edit_text("⏳ Отправка…")
+        ids = d["ids"] or [u["tg_id"] for u in q("SELECT tg_id FROM users WHERE blocked=0 AND banned=0")]
+        for tg in ids:
+            try:
+                mm = await bot.send_message(tg, T("📣 <b>Сообщение от администрации</b>\n\n{t}", t=d["text"]))
+                d["sent"].append((tg, mm.message_id))
+            except TelegramAPIError:
+                pass
+            await asyncio.sleep(0.05)
+        await cb.message.edit_text(f"✅ Отправлено: {len(d['sent'])}",
+                                   reply_markup=KB([[B("Отозвать", f"mc:undo:{tok}", R, "cross")]]))
+    elif act == "undo":
+        for tg, mid in d["sent"]:
+            await del_msg(tg, mid)
+            await asyncio.sleep(0.03)
+        MASS.pop(tok, None)
+        await cb.message.edit_text("↩️ Рассылка отозвана.")
+    await cb.answer()
+
+
+# ====================== АДМИН-ПАНЕЛЬ ======================
+def stats_text():
+    t = now()
+    c = lambda sql, *a: q1(sql, *a)[0]
+    return T(
+        "📊 <b>Статистика бота</b>\n\nПользователей — {u}\nПремиум активен — {p}\nВ бане — {b}\nМодераторов — {mo}\n"
+        "Активных постов — {po}\nДиалогов сейчас — {da}\nДиалогов всего — {dt}\nОткрытых жалоб — {rp}\nОткрытых запросов — {sq}",
+        u=c("SELECT COUNT(*) FROM users"), p=c("SELECT COUNT(*) FROM users WHERE premium_until>?", t),
+        b=c("SELECT COUNT(*) FROM users WHERE banned=1"), mo=c("SELECT COUNT(*) FROM users WHERE role='mod'"),
+        po=c("SELECT COUNT(*) FROM posts WHERE expires>?", t), da=c("SELECT COUNT(*) FROM dialogs WHERE ended=0"),
+        dt=c("SELECT COUNT(*) FROM dialogs"), rp=c("SELECT COUNT(*) FROM reports WHERE status='open'"),
+        sq=c("SELECT COUNT(*) FROM support WHERE status='open'"))
+
+
+def promo_list_text():
+    rows = q("SELECT * FROM promos")
+    if not rows:
+        return "🚀 <b>Промокоды</b>\n\nПусто."
+    lines = []
+    for p in rows:
+        tu = get_user(p["target"]) if p["target"] else None
+        who = f"для {tu['uid']}" if tu else "для всех"
+        lines.append(f"<code>{esc(p['shown'])}</code> — {kind_label(p['kind'])} — осталось {p['uses_left']} — {who}")
+    return "🚀 <b>Промокоды</b>\n\n" + "\n".join(lines)
+
+
+def import_summary(counts, restored, folder):
+    summary = "\n".join(f"• {t}: {c}" for t, c in counts.items()) or "—"
+    return P(f"✅ Импорт завершён.\n\n<blockquote>{esc(summary)}</blockquote>\n"
+             f"Медиа восстановлено: {restored}\nИмпортированная папка сохранена: <code>{esc(folder)}</code>")
+
+
+async def admin_op(op, text, chat):
+    """Выполняет действие админ-панели (и текстовой команды). Возвращает текст ответа."""
+    text = (text or "").strip()
+    if op == "promo_new":
+        parts = [p.strip() for p in text.split("|")]
+        if len(parts) < 3:
+            return "⚠️ Формат: КОД | дней | использований | кому"
+        code, kind, uses = parts[0], parse_days(parts[1]), parts[2]
+        if not code or " " in code or not kind or not uses.isdigit() or int(uses) <= 0:
+            return "⚠️ Проверьте значения: дней — число или «навсегда», использований — число больше нуля, код без пробелов."
+        target = 0
+        tgt = parts[3] if len(parts) > 3 else "-"
+        if tgt not in ("-", ""):
+            u = resolve(tgt, create=False)
+            if not u:
+                return NOUSER
+            target = u["tg_id"]
+        ex("INSERT OR REPLACE INTO promos(code, shown, kind, uses_left, created, target) VALUES(?,?,?,?,?,?)",
+           code.lower(), code, kind, int(uses), now(), target)
+        who = f"для {esc(get_user(target)['uid'])}" if target else "для всех"
+        return f"✅ Промокод <code>{esc(code)}</code> — {kind_label(kind)}, использований: {uses}, {who}"
+    if op == "promo_del":
+        n = ex("DELETE FROM promos WHERE code=?", text.lower()).rowcount
+        return "✅ Промокод удалён." if n else "❌ Промокод не найден."
+    if op == "prem_give":
+        parts = [p.strip() for p in text.split("|")]
+        u = resolve(parts[0], create=False)
+        if not u:
+            return NOUSER
+        kind = parse_days(parts[1]) if len(parts) > 1 else None
+        if not kind:
+            return "⚠️ Укажите дней числом или «навсегда»."
+        apply_kind(u["tg_id"], kind)
+        await notify(u["tg_id"], P("💎 Вам выдан премиум!"))
+        return f"✅ Премиум выдан: {kind_label(kind)}"
+    if op == "prem_take":
+        u = resolve(text, create=False)
+        if not u:
+            return NOUSER
+        setu(u["tg_id"], premium_until=0)
+        reset_premium_features(u["tg_id"])
+        return "✅ Премиум снят."
+    if op in ("mod_give", "mod_take"):
+        u = resolve(text, create=False)
+        if not u:
+            return NOUSER
+        if op == "mod_give":
+            setu(u["tg_id"], role="mod")
+            await notify(u["tg_id"], P("👑 Вам выдана роль модератора. Команды — /help"))
+            return "✅ Модерка выдана."
+        setu(u["tg_id"], role="")
+        return "✅ Модерка снята."
+    if op == "set_username":
+        parts = text.split()
+        if len(parts) < 2:
+            return "⚠️ Формат: @тг_юзернейм новый_юз"
+        u = resolve_tg(parts[0])
+        if not u:
+            return NOUSER
+        h = parts[1].lstrip("@")
+        if not admin_handle_ok(h):
+            return "⚠️ Юз: от 1 до 32 символов, без пробелов."
+        if not set_handle(u["tg_id"], h):
+            return "❌ Такой юз уже занят."
+        return f"✅ Юз пользователя {esc(u['uid'])} теперь @{esc(h)}"
+    if op == "set_random":
+        u = resolve(text, create=False)
+        if not u:
+            return NOUSER
+        h = new_handle()
+        set_handle(u["tg_id"], h)
+        return f"✅ Новый юз: @{esc(h)}"
+    if op == "stats_user":
+        u = resolve(text, create=False)
+        return user_card(u) if u else NOUSER
+    if op == "reset_warns":
+        ex("UPDATE users SET warns=0 WHERE banned=0")
+        msg = text if text and text != "-" else "Все предупреждения сброшены. Соблюдайте правила!"
+        n = 0
+        for u in q("SELECT tg_id FROM users WHERE banned=0 AND blocked=0"):
+            if await notify(u["tg_id"], T("🎉 {t}", t=msg)):
+                n += 1
+            await asyncio.sleep(0.05)
+        return f"✅ Предупреждения сброшены. Уведомлено: {n}"
+    if op.startswith("price:"):
+        key = op.split(":", 1)[1]
+        if not text.isdigit() or int(text) <= 0:
+            return "⚠️ Введите число больше нуля."
+        ckey = "p_handle" if key == "handle" else f"p{key}"
+        cfg_set(ckey, int(text))
+        return f"✅ Цена обновлена: {text} ⭐"
+    if op == "importdir":
+        path = text
+        if not os.path.isdir(path):
+            return "⚠️ Папка не найдена на сервере."
+        db_path = find_db(path)
+        if not db_path:
+            return "❌ В папке не найден db.txt"
+        with open(db_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        try:
+            counts, restored = await apply_import(chat, content, os.path.dirname(db_path))
+        except Exception as e:
+            log.exception("importdir")
+            return f"❌ Ошибка импорта: {esc(str(e))}"
+        return import_summary(counts, restored, path)
+    return "⚠️ Неизвестное действие."
+
+
+@r.message(Command("admin"), Admin())
+async def c_admin(m: Message):
+    t, k = v_admin()
+    await m.answer(t, reply_markup=k)
+
+
+# Текстовые команды админов (дублируют кнопки админ-панели)
+@r.message(Command("set_username"), Admin())
+async def c_set_username(m: Message, command: CommandObject):
+    await m.answer(await admin_op("set_username", command.args or "", m.chat.id))
+
+
+@r.message(Command("set_random"), Admin())
+async def c_set_random(m: Message, command: CommandObject):
+    await m.answer(await admin_op("set_random", command.args or "", m.chat.id))
+
+
+@r.message(Command("promo_create"), Admin())
+async def c_promo_create(m: Message, command: CommandObject):
+    await m.answer(await admin_op("promo_new", " | ".join((command.args or "").split()), m.chat.id))
+
+
+@r.callback_query(F.data.startswith("a:"), Admin())
+async def a_nav(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    name = cb.data[2:]
+    if name == "main":
+        t, k = v_admin()
+    else:
+        t, k = v_admin_sub(name)
+        if t is None:
+            return await cb.answer()
+    await show(cb, t, k)
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("ap:"), Admin())
+async def ap_cb(cb: CallbackQuery, state: FSMContext):
+    op = cb.data[3:]
+    if op == "x":
+        await state.clear()
+        await del_msg(cb.message.chat.id, cb.message.message_id)
+        return await cb.answer("Отменено")
+    if op == "reset_warns":
+        await state.set_state(S.ap)
+        await state.update_data(op=op)
+        await cb.message.answer(P(ADMIN_FORMS[op]), reply_markup=KB([[B("Отмена", "ap:x", R, "cross")]]))
+        return await cb.answer()
+    if op not in ADMIN_FORMS:
+        return await cb.answer()
+    await state.set_state(S.ap)
+    await state.update_data(op=op)
+    await cb.message.answer(P(ADMIN_FORMS[op]), reply_markup=KB([[B("Отмена", "ap:x", R, "cross")]]))
+    await cb.answer()
+
+
+@r.message(StateFilter(S.ap), F.text, Admin())
+async def ap_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    res = await admin_op(d.get("op", ""), m.text, m.chat.id)
+    await m.answer(res, reply_markup=KB([BACK("a:main")]))
+
+
+@r.callback_query(F.data.startswith("ad:"), Admin())
+async def ad_cb(cb: CallbackQuery, state: FSMContext):
+    act = cb.data[3:]
+    chat = cb.message.chat.id
+    if act == "gw_new":
+        await gw_wizard_start(chat, state)
+        return await cb.answer()
+    if act == "gw_list":
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "backup":
+        await cb.answer("Готовлю бэкап…")
+        return await send_backup(chat)
+    if act == "import":
+        await state.clear()
+        await state.set_state(S.importbd)
+        await cb.message.answer(import_prompt(), reply_markup=KB([
+            [B("Импорт папки на сервере", "ap:importdir", BL, "card")],
+            [B("Отмена", "ap:x", R, "cross")]]))
+        return await cb.answer()
+    if act == "stats":
+        await cb.message.answer(stats_text())
+        return await cb.answer()
+    if act == "cmds":
+        await cb.message.answer(HELP_MOD)
+        return await cb.answer()
+    if act == "promo_list":
+        await cb.message.answer(P(promo_list_text()))
+        return await cb.answer()
+    if act == "clean_media":
+        await cb.message.answer("⚠️ Удалить ВСЕ посты (медиа и текст) из базы?",
+                                reply_markup=KB([[B("Да", "cf:media", G, "ok"), B("Нет", "cf:x", R, "cross")]]))
+        return await cb.answer()
+    if act == "clean_data":
+        await cb.message.answer("⚠️ Очистить данные о подписках, нарушениях, банах и жалобах?",
+                                reply_markup=KB([[B("Да", "cf:data", G, "ok"), B("Нет", "cf:x", R, "cross")]]))
+        return await cb.answer()
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("cf:"), Admin())
+async def cf(cb: CallbackQuery):
+    act = cb.data[3:]
+    if act == "media":
+        n = ex("DELETE FROM posts").rowcount
+        sweep_media(force=True)
+        await cb.message.edit_text(f"✅ Посты удалены: {n}")
+    elif act == "data":
+        ex("UPDATE users SET premium_until=0, warns=0, strikes=0, banned=0, ban_reason='', muted_until=0")
+        ex("UPDATE users SET auto_on=0, search_n=1, stats_on=1, show_handle=0")
+        ex("DELETE FROM reports")
+        await cb.message.edit_text("✅ Данные о подписках и нарушениях очищены.")
+    else:
+        await cb.message.edit_text("Отменено.")
+    await cb.answer()
+
+
+# ====================== БЭКАП / ИМПОРТ ======================
+IMPORT_TABLES = ("users", "posts", "dialogs", "ratings", "reports", "support",
+                 "promos", "promo_uses", "letters", "anons",
+                 "referrals", "giveaways", "giveaway_users", "giveaway_prizes", "settings")
+
+
+def dump_db_text():
+    out = [f"AnonBit DB dump {fdt(now())}"]
+    for t in IMPORT_TABLES:
+        out.append(f"\n=== {t} ===")
+        for row in q(f"SELECT * FROM {t}"):
+            out.append(json.dumps(dict(row), ensure_ascii=False, default=str))
+    return "\n".join(out)
+
+
+def media_path(name): return os.path.join(MEDIA_DIR, name)
+
+
+async def store_media(pid, ct, fid):
+    if ct == "text" or not fid:
+        return ""
+    name = f"post_{pid}{MEDIA_EXT.get(ct, '.bin')}"
+    path = media_path(name)
+    try:
+        await bot.download(fid, destination=path)
+    except Exception:
+        log.exception("Не удалось скачать медиа поста #%s", pid)
+        return ""
+    ex("UPDATE posts SET media=? WHERE id=?", name, pid)
+    return path
+
+
+async def ensure_media(p):
+    if p["ctype"] == "text" or not p["file_id"]:
+        return ""
+    name = p["media"]
+    if name and os.path.isfile(media_path(name)):
+        return name
+    path = await store_media(p["id"], p["ctype"], p["file_id"])
+    return os.path.basename(path) if path else ""
+
+
+def sweep_media(force=False):
+    live = {r["media"] for r in q("SELECT media FROM posts WHERE media!='' AND expires>?", now())}
+    t = time.time()
+    for name in os.listdir(MEDIA_DIR):
+        fp = media_path(name)
+        if name in live or not os.path.isfile(fp):
+            continue
+        if not force and t - os.path.getmtime(fp) < 120:
+            continue
+        try:
+            os.remove(fp)
+        except OSError:
+            pass
+
+
+async def send_backup(chat):
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    root = os.path.join(BACKUP_DIR, f"export_{ts}")
+    mdir = os.path.join(root, "media")
+    os.makedirs(mdir, exist_ok=True)
+    t = now()
+    rows = q("SELECT p.*, u.uid AS uid FROM posts p LEFT JOIN users u ON u.tg_id=p.user_id "
+             "WHERE p.expires>? ORDER BY p.id", t)
+    lines = [f"Активные посты на {fdt(t)} · всего: {len(rows)}", ""]
+    files = missing = 0
+    for p in rows:
+        name = await ensure_media(p)
+        if name:
+            shutil.copy2(media_path(name), os.path.join(mdir, name))
+            files += 1
+        elif p["ctype"] != "text":
+            missing += 1
+        lines.append(f"#{p['id']} · {p['uid'] or '?'} · {p['ctype']} · осталось {fleft(p['expires'] - t)} "
+                     f"(до {fdt(p['expires'])})")
+        lines.append(f"    текст: {p['text'] or '—'}")
+        lines.append(f"    файл: {name or '—'}")
+    with open(os.path.join(root, "posts.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    dump = dump_db_text()
+    with open(os.path.join(root, "db.txt"), "w", encoding="utf-8") as f:
+        f.write(dump)
+    zpath = shutil.make_archive(root, "zip", os.path.dirname(root), os.path.basename(root))
+    caption = (f"📦 Бэкап: постов {len(rows)}, медиа {files}"
+               + (f", не удалось докачать {missing}" if missing else "")
+               + "\nВнутри: media/ · posts.txt (остаток времени) · db.txt")
+    try:
+        await bot.send_document(chat, FSInputFile(zpath), caption=caption)
+        shutil.rmtree(root, ignore_errors=True)
+        os.remove(zpath)
+    except TelegramAPIError as e:
+        await bot.send_message(chat, P(f"⚠️ Архив не отправлен ({esc(str(e))}). Папка сохранена на сервере: {esc(root)}.zip"))
+    try:
+        await bot.send_document(chat, BufferedInputFile(dump.encode("utf-8"), filename="anon_db.txt"),
+                                caption="🗄 Вся база (.txt)")
+    except TelegramAPIError as e:
+        await bot.send_message(chat, P(f"⚠️ База не отправлена: {esc(str(e))}"))
+
+
+def _parse_dump_line(line: str):
+    line = line.strip()
+    if not line:
+        return None
+    if line.startswith("{"):
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            return None
+    data = {}
+    for part in line.split(" | "):
+        if "=" not in part:
+            continue
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k:
+            data[k] = None if v == "None" else v
+    return data or None
+
+
+def _do_import(content: str) -> dict:
+    sections, current = {}, None
+    for line in content.splitlines():
+        s = line.strip()
+        if s.startswith("=== ") and s.endswith(" ==="):
+            current = s[4:-4].strip()
+            sections[current] = []
+        elif current and s:
+            sections[current].append(s)
+    if not sections or "users" not in sections:
+        raise ValueError("Пустой или некорректный дамп (нет раздела 'users')")
+    counts = {}
+    db.execute("BEGIN")
+    try:
+        for t in IMPORT_TABLES:
+            if t not in sections:
+                continue
+            cols_exist = {x["name"] for x in db.execute(f"PRAGMA table_info({t})")}
+            ex(f"DELETE FROM {t}")
+            cnt = 0
+            for line in sections[t]:
+                row = _parse_dump_line(line)
+                if not row:
+                    continue
+                row = {k: v for k, v in row.items() if k in cols_exist}
+                if not row:
+                    continue
+                cols = list(row.keys())
+                ph = ", ".join("?" * len(cols))
+                try:
+                    ex(f"INSERT OR REPLACE INTO {t}({', '.join(cols)}) VALUES({ph})", *[row[c] for c in cols])
+                    cnt += 1
+                except sqlite3.Error as e:
+                    log.warning("import %s skip: %s | %s", t, e, line[:160])
+            counts[t] = cnt
+        ex("UPDATE users SET captcha_ok=1")
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return counts
+
+
+def find_db(folder):
+    for root, _, files in os.walk(folder):
+        if "db.txt" in files:
+            return os.path.join(root, "db.txt")
+    return None
+
+
+def restore_media(src_dir):
+    mdir = os.path.join(src_dir, "media")
+    if not os.path.isdir(mdir):
+        return 0
+    n = 0
+    for name in os.listdir(mdir):
+        shutil.copy2(os.path.join(mdir, name), media_path(name))
+        n += 1
+    return n
+
+
+async def apply_import(chat, content, src_dir):
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    bpath = os.path.join(BACKUP_DIR, f"before_import_{ts}.txt")
+    with open(bpath, "w", encoding="utf-8") as f:
+        f.write(dump_db_text())
+    try:
+        await bot.send_document(chat, FSInputFile(bpath),
+                                caption="💾 Текущая база ДО импорта — сохраните, она также лежит в backup/")
+    except TelegramAPIError:
+        pass
+    counts = _do_import(content)
+    restored = restore_media(src_dir) if src_dir else 0
+    return counts, restored
+
+
+def import_prompt():
+    return P("📥 <b>Импорт базы</b>\n\nОтправьте:\n• <b>.txt</b> — файл базы (от бэкапа)\n"
+             "• <b>.zip</b> — архив папки бэкапа (база + медиа)\n\n"
+             "Текущая база будет заменена, но перед этим она сохранится в папку backup/ и придёт вам файлом.\n"
+             "Для папки на сервере — кнопка ниже.")
+
+
+@r.message(StateFilter(S.importbd), F.document, Admin())
+async def importbd_file(m: Message, state: FSMContext):
+    name = (m.document.file_name or "").lower()
+    if not name.endswith((".txt", ".zip")):
+        return await m.answer("❌ Нужен файл .txt или .zip (архив папки бэкапа)")
+    try:
+        f = await bot.get_file(m.document.file_id)
+        buf = await bot.download_file(f.file_path)
+        data = buf.read()
+    except Exception as e:
+        log.exception("importBd read")
+        return await m.answer(f"❌ Ошибка чтения файла: {esc(str(e))}")
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    folder = os.path.join(IMPORT_DIR, f"import_{ts}")
+    os.makedirs(folder, exist_ok=True)
+    try:
+        if name.endswith(".zip"):
+            zp = os.path.join(folder, "upload.zip")
+            with open(zp, "wb") as fh:
+                fh.write(data)
+            zipfile.ZipFile(zp).extractall(folder)
+            os.remove(zp)
+        else:
+            with open(os.path.join(folder, "db.txt"), "wb") as fh:
+                fh.write(data)
+        db_path = find_db(folder)
+        if not db_path:
+            return await m.answer("❌ В архиве/файле не найден db.txt")
+        with open(db_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        counts, restored = await apply_import(m.chat.id, content, os.path.dirname(db_path))
+    except Exception as e:
+        log.exception("importBd apply")
+        return await m.answer(f"❌ Ошибка импорта: {esc(str(e))}")
+    await state.clear()
+    await m.answer(import_summary(counts, restored, folder))
+
+
+# ====================== РОЗЫГРЫШИ ======================
+def _u16_idx(s, off):
+    return len(s.encode("utf-16-le")[:off * 2].decode("utf-16-le", errors="ignore"))
+
+
+async def gw_wizard_start(chat, state: FSMContext):
+    await state.clear()
+    await state.set_state(S.gw_title)
+    await bot.send_message(chat, P("🎁 <b>Новый розыгрыш</b>\n\nШаг 1 из 3 — название кнопки (до 50 символов). Можно с премиум-эмодзи в начале.\n\n/cancel — отмена"),
+                           reply_markup=KB([[B("Отмена", "gwn:x", R, "cross")]]))
+
+
+async def gw_ask_modal(chat, state: FSMContext):
+    await state.set_state(S.gw_modal)
+    await bot.send_message(chat, P("Шаг 3 из 3 — текст всплывающего окна после нажатия (до 200 символов)."),
+                           reply_markup=KB([[B("Без текста", "gwn:skip", BL)], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+async def gw_confirm(chat, state: FSMContext):
+    d = await state.get_data()
+    await state.set_state(S.gw_confirm)
+    need = d.get("need", 0)
+    txt = (f"🎁 <b>Проверьте розыгрыш</b>\n\nКнопка: <b>{esc(d.get('title', ''))}</b>\n"
+           f"Условие: {'пригласить ' + str(need) if need else 'без рефералов (случайный победитель)'}\n"
+           f"Окно: {esc(d.get('modal') or '—')}")
+    await bot.send_message(chat, P(txt), reply_markup=KB([[B("Создать", "gwn:ok", G, "ok")], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+def create_giveaway(title, need, modal, by, icon=""):
+    return ex("INSERT INTO giveaways(title, icon, need, modal, created, created_by) VALUES(?,?,?,?,?,?)",
+              title[:50], icon or "", need, (modal or "")[:200], now(), by).lastrowid
+
+
+@r.message(StateFilter(S.gw_title), F.text, Admin())
+async def gw_title_in(m: Message, state: FSMContext):
+    raw, icon = m.text or "", ""
+    for e in (m.entities or []):
+        if e.type == "custom_emoji" and e.offset == 0:
+            icon = e.custom_emoji_id
+            raw = raw[_u16_idx(raw, e.offset + e.length):]
+            break
+    title = raw.strip()[:50]
+    if not title or title.startswith("/"):
+        return await m.answer("⚠️ Введите название текстом.")
+    await state.update_data(title=title, icon=icon)
+    await state.set_state(S.gw_need)
+    await m.answer(P("Шаг 2 из 3 — сколько рефералов нужно пригласить для участия? Введите число.\n"
+                     "Или «Без рефералов» (победитель будет выбран случайно)."),
+                   reply_markup=KB([[B("Без рефералов", "gwn:need0", BL, "user")], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+@r.message(StateFilter(S.gw_need), F.text, Admin())
+async def gw_need_in(m: Message, state: FSMContext):
+    s = m.text.strip()
+    if not s.isdigit() or int(s) > 1000:
+        return await m.answer("⚠️ Введите число (например 5) или нажмите «Без рефералов».")
+    await state.update_data(need=int(s))
+    await gw_ask_modal(m.chat.id, state)
+
+
+@r.callback_query(F.data == "gwn:need0", Admin())
+async def gw_need0(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_need.state:
+        return await cb.answer("Устарело", show_alert=True)
+    await state.update_data(need=0)
+    await gw_ask_modal(cb.message.chat.id, state)
+    await cb.answer()
+
+
+@r.message(StateFilter(S.gw_modal), F.text, Admin())
+async def gw_modal_in(m: Message, state: FSMContext):
+    text = m.text.strip()
+    if text.startswith("/"):
+        return
+    await state.update_data(modal=text[:200])
+    await gw_confirm(m.chat.id, state)
+
+
+@r.callback_query(F.data == "gwn:skip", Admin())
+async def gw_skip(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_modal.state:
+        return await cb.answer("Устарело", show_alert=True)
+    await state.update_data(modal="")
+    await gw_confirm(cb.message.chat.id, state)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "gwn:ok", Admin())
+async def gw_ok(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_confirm.state:
+        return await cb.answer("Устарело", show_alert=True)
+    d = await state.get_data()
+    await state.clear()
+    gid = create_giveaway(d["title"], d.get("need", 0), d.get("modal", ""), cb.from_user.id, d.get("icon", ""))
+    await safe_edit(cb.message.chat.id, cb.message.message_id,
+                    P(f"✅ Розыгрыш #{gid} создан. Он появился в главном меню."), KB([BACK("a:main")]))
+    await cb.answer()
+
+
+@r.callback_query(F.data == "gwn:x", Admin())
+async def gw_x(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(cb.message.chat.id, cb.message.message_id, "Отменено.", KB([BACK("a:main")]))
+    await cb.answer()
+
+
+def gw_get(gid): return q1("SELECT * FROM giveaways WHERE id=?", gid)
+def gw_parts(gid): return q1("SELECT COUNT(*) FROM giveaway_users WHERE gid=?", gid)[0]
+def gw_until(g): return g["ended_at"] if g["status"] == "ended" else 0
+
+
+def gw_leaders(g, limit=10):
+    until = gw_until(g)
+    return q("""SELECT gu.user_id AS uid, COUNT(r.id) AS c FROM giveaway_users gu
+                LEFT JOIN referrals r ON r.inviter=gu.user_id AND r.counted=1 AND r.counted_ts>=?
+                     AND (?=0 OR r.counted_ts<=?)
+                WHERE gu.gid=? GROUP BY gu.user_id HAVING c>0
+                ORDER BY c DESC, MIN(gu.ts) ASC LIMIT ?""", g["created"], until, until, g["id"], limit)
+
+
+def gw_prizes(gid):
+    return {x["user_id"]: x["d"] for x in q("SELECT user_id, SUM(days) AS d FROM giveaway_prizes WHERE gid=? GROUP BY user_id", gid)}
+
+
+def plabel(days): return PRIZE_LBL.get(days, f"{days} дн.")
+
+
+def gw_list_view():
+    rows = q("SELECT * FROM giveaways ORDER BY (status='active') DESC, id DESC LIMIT 30")
+    kb = []
+    if rows:
+        kb += [[B(f"{'🟢' if g['status'] == 'active' else '🏁'} #{g['id']} {g['title'][:24]} · {gw_parts(g['id'])}",
+                  f"gv:o:{g['id']}", BL)] for g in rows]
+        t = "🎁 <b>Розыгрыши</b>\n\nВыберите розыгрыш для управления."
+    else:
+        t = "🎁 <b>Розыгрышей пока нет</b>\n\nСоздайте первый кнопкой ниже."
+    kb.append([B("➕ Новый розыгрыш", "ad:gw_new", G, "gem")])
+    kb.append(BACK("a:main"))
+    return P(t), KB(kb)
+
+
+def gw_card(g):
+    n = gw_parts(g["id"])
+    prizes = gw_prizes(g["id"])
+    lead = gw_leaders(g) if g["need"] else []
+    L = [f"🎁 <b>Розыгрыш #{g['id']}</b> — {esc(g['title'])}",
+         f"Статус: {'🟢 активен' if g['status'] == 'active' else '🏁 завершён (' + fdt(g['ended_at']) + ')'}",
+         f"Условие: {'пригласить ' + str(g['need']) + ' (за время розыгрыша)' if g['need'] else 'без рефералов — победитель случайный'}",
+         f"Участников: {n}", f"Создан: {fdt(g['created'])}"]
+    if g["modal"]:
+        L.append(f"Окно: <i>{esc(g['modal'])}</i>")
+    if g["need"]:
+        L.append("\n🏆 <b>Лидеры (топ-10)</b>")
+        if not lead:
+            L.append("Пока никого — рефералов ещё нет.")
+        medals = ["🥇", "🥈", "🥉"]
+        for i, x in enumerate(lead):
+            u = get_user(x["uid"])
+            name = f"{esc(u['uid'])} {esc(uname(u))}"
+            line = f"{medals[i]} <b>{name}</b> — {x['c']} реф." if i < 3 else f"{i + 1}. {name} — {x['c']} реф."
+            if x["uid"] in prizes:
+                line += f" · 🎁 {plabel(prizes[x['uid']])}"
+            L.append(line)
+    elif g["winner"]:
+        u = get_user(g["winner"])
+        line = f"\n🎲 <b>Победитель:</b> {esc(u['uid'])} {esc(uname(u))}" if u else ""
+        if g["winner"] in prizes:
+            line += f" · 🎁 {plabel(prizes[g['winner']])}"
+        L.append(line)
+    rows, btns = [], []
+    for i, x in enumerate(lead):
+        u = get_user(x["uid"])
+        tag = ["🥇", "🥈", "🥉"][i] if i < 3 else f"{i + 1}."
+        btns.append(B(f"{tag} {u['uid']} · {x['c']}", f"gv:l:{g['id']}:{x['uid']}", G if i < 3 else BL))
+    for i in range(0, len(btns), 2):
+        rows.append(btns[i:i + 2])
+    if not g["need"]:
+        rows.append([B("🎲 Случайный участник", f"gv:rnd:{g['id']}", G)])
+    rows.append([B("🔄 Обновить", f"gv:o:{g['id']}", BL),
+                 B("🏁 Завершить", f"gv:end:{g['id']}", R) if g["status"] == "active"
+                 else B("▶️ Возобновить", f"gv:reopen:{g['id']}", G)])
+    rows.append([B("🗑 Удалить", f"gv:del:{g['id']}", R)])
+    rows.append(BACK("gv:list:0"))
+    return "\n".join(L), KB(rows)
+
+
+def gw_prize_view(g, uid, rnd=False):
+    u = get_user(uid)
+    refs = ref_count(uid, g["created"], gw_until(g))
+    t = T("🏆 <b>Награда</b> — розыгрыш #{id} «{ti}»\n\nПользователь: {u} · {un} · <code>{tg}</code>\n"
+          "Рефералов за розыгрыш: {c}\n💎 Премиум: {p}\n\nВыберите срок премиума:",
+          id=g["id"], ti=g["title"], u=u["uid"], un=uname(u), tg=u["tg_id"], c=refs, p=prem_line(u))
+    opts = [B(lbl, f"gv:p:{g['id']}:{uid}:{d}", G) for d, lbl in PRIZE_OPTS]
+    rows = [opts[i:i + 3] for i in range(0, len(opts), 3)]
+    if rnd:
+        rows.append([B("🎲 Ещё раз", f"gv:rnd:{g['id']}", BL)])
+    rows.append(BACK(f"gv:o:{g['id']}"))
+    return t, KB(rows)
+
+
+@r.callback_query(F.data.startswith("gv:"), Admin())
+async def gv(cb: CallbackQuery):
+    p = cb.data.split(":")
+    act = p[1]
+    if act == "list":
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer()
+    g = gw_get(int(p[2]))
+    if not g:
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer("Розыгрыш не найден", show_alert=True)
+    gid = g["id"]
+    if act == "o":
+        t, kb = gw_card(g)
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "end":
+        ex("UPDATE giveaways SET status='ended', ended_at=? WHERE id=?", now(), gid)
+        t, kb = gw_card(gw_get(gid))
+        await show(cb, t, kb)
+        return await cb.answer("🏁 Розыгрыш завершён, кнопка убрана из главного меню")
+    if act == "reopen":
+        ex("UPDATE giveaways SET status='active', ended_at=0 WHERE id=?", gid)
+        t, kb = gw_card(gw_get(gid))
+        await show(cb, t, kb)
+        return await cb.answer("▶️ Розыгрыш снова активен")
+    if act == "rnd":
+        rows = q("SELECT gu.user_id FROM giveaway_users gu JOIN users u ON u.tg_id=gu.user_id "
+                 "WHERE gu.gid=? AND u.banned=0", gid)
+        if not rows:
+            return await cb.answer("Нет участников", show_alert=True)
+        uid = random.choice(rows)["user_id"]
+        ex("UPDATE giveaways SET winner=? WHERE id=?", uid, gid)
+        t, kb = gw_prize_view(gw_get(gid), uid, rnd=True)
+        await show(cb, "🎲 <b>Случайный победитель выбран!</b>\n\n" + t, kb)
+        return await cb.answer()
+    if act == "l":
+        uid = int(p[3])
+        if not get_user(uid):
+            return await cb.answer("Пользователь не найден", show_alert=True)
+        t, kb = gw_prize_view(g, uid)
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "p":
+        uid, days = int(p[3]), int(p[4])
+        if days not in PRIZE_LBL or not get_user(uid):
+            return await cb.answer("Ошибка", show_alert=True)
+        add_premium(uid, days=days)
+        ex("INSERT INTO giveaway_prizes(gid, user_id, days, ts, by_id) VALUES(?,?,?,?,?)", gid, uid, days, now(), cb.from_user.id)
+        await notify(uid, T("🎁 <b>Поздравляем!</b>\n\nЗа розыгрыш «{t}» вам выдан премиум: {d}\n\n💎 Премиум: {pr}",
+                            t=g["title"], d=plabel(days), pr=prem_line(get_user(uid))))
+        t, kb = gw_card(g)
+        await show(cb, t, kb)
+        return await cb.answer(f"✅ Премиум на {plabel(days)} выдан", show_alert=False)
+    if act == "del":
+        await show(cb, f"🗑 Удалить розыгрыш #{gid} «{esc(g['title'])}»? Кнопка пропадёт, участники и призы будут удалены.",
+                   KB([[B("Да, удалить", f"gv:delok:{gid}", R, "ok"), B("Нет", f"gv:o:{gid}", G, "cross")]]))
+        return await cb.answer()
+    if act == "delok":
+        ex("DELETE FROM giveaway_users WHERE gid=?", gid)
+        ex("DELETE FROM giveaway_prizes WHERE gid=?", gid)
+        ex("DELETE FROM giveaways WHERE id=?", gid)
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer("🗑 Удалён")
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("gw:"))
+async def gw_click(cb: CallbackQuery):
+    tg = cb.from_user.id
+    g = gw_get(int(cb.data[3:]))
+    if not g or g["status"] != "active":
+        t, kb = v_main(tg)
+        await show(cb, t, kb)
+        return await cb.answer("🏁 Розыгрыш завершён", show_alert=True)
+    mine = q1("SELECT 1 FROM giveaway_users WHERE gid=? AND user_id=?", g["id"], tg)
+    if mine:
+        msg = "✅ Вы уже участвуете в розыгрыше"
+    else:
+        refs = ref_count(tg, g["created"])
+        if refs < g["need"]:
+            msg = f"❌ Чтобы участвовать, нужно пригласить: {g['need']}\nВы пригласили за время розыгрыша: {refs}"
+        else:
+            ex("INSERT OR IGNORE INTO giveaway_users(gid, user_id, ts) VALUES(?,?,?)", g["id"], tg, now())
+            msg = "✅ Вы участвуете в розыгрыше!"
+            t, kb = v_main(tg)
+            await show(cb, t, kb)
+    if g["modal"]:
+        msg += "\n\n" + g["modal"]
+    await cb.answer(msg if len(msg) <= 200 else msg[:199] + "…", show_alert=True)
+
+
+# ====================== НАКАЗАНИЯ ======================
+async def apply_warn(tg, reason, strike=False):
+    t = get_user(tg)
+    w = min(MAX_WARNS, t["warns"] + 1)
+    setu(tg, warns=w)
+    if strike:
+        incu(tg, "strikes")
+        setu(tg, muted_until=now() + 86400)
+        ex("DELETE FROM posts WHERE user_id=?", tg)
+    await notify(tg, T("⚠️ <b>ВНИМАНИЕ, УВЕДОМЛЕНИЕ ПО НАРУШЕНИЮ</b>\n\n<blockquote>{r}</blockquote>\n\nНарушения — {sq}",
+                       r=reason, sq=squares(w)))
+    if w >= MAX_WARNS:
+        await do_ban(tg, "Исчерпаны все предупреждения")
+    return w
+
+
+async def do_ban(tg, reason):
+    if tg in ADMINS:
+        return
+    setu(tg, banned=1, ban_reason=reason, role="", muted_until=0)
+    d = active_dialog(tg)
+    if d:
+        await end_dialog(d["id"], 0)
+    ex("DELETE FROM posts WHERE user_id=?", tg)
+    await notify(tg, T("🚫 <b>Вы заблокированы навсегда.</b>\n\n<blockquote>{r}</blockquote>", r=reason))
+
+
+async def perform(act, tg, reason):
+    t = get_user(tg)
+    if not t:
+        return NOUSER
+    reason = (reason or "").strip() or "Нарушение правил"
+    if act in ("w", "s"):
+        w = await apply_warn(tg, reason, strike=(act == "s"))
+        return f"✅ {'Страйк' if act == 's' else 'Предупреждение'} выдан. Нарушения: {w}/{MAX_WARNS}"
+    if act == "b":
+        if tg in ADMINS:
+            return "⚠️ Администратора забанить нельзя."
+        await do_ban(tg, reason)
+        return "✅ Пользователь забанен."
+    if act == "dp":
+        n = ex("DELETE FROM posts WHERE user_id=?", tg).rowcount
+        if n:
+            await notify(tg, T("⚠️ Ваш пост удалён модератором.\n\n<blockquote>{r}</blockquote>", r=reason))
+        return "✅ Пост удалён." if n else "ℹ️ У пользователя нет активного поста."
+    return "?"
+
+
+# ====================== ПОСТЫ ======================
+WRAP = {"bold": ("<b>", "</b>"), "italic": ("<i>", "</i>"), "underline": ("<u>", "</u>"),
+        "strikethrough": ("<s>", "</s>"), "spoiler": ("<tg-spoiler>", "</tg-spoiler>")}
+
+
+def ents_to_html(text, ents, premium):
+    """Переводит текст с entities Telegram в безопасный HTML.
+    Премиум-эмодзи сохраняются только у премиум-пользователей; у остальных остаётся обычный символ."""
+    if not text:
+        return ""
+    ents = [e for e in (ents or []) if e.type in WRAP or (e.type == "custom_emoji" and premium)]
+    if not ents:
+        return esc(text)
+    units = text.encode("utf-16-le")
+    L = len(units) // 2
+
+    def sub(a, b):
+        return units[a * 2:b * 2].decode("utf-16-le", errors="replace")
+
+    pts = sorted({0, L, *[min(max(e.offset, 0), L) for e in ents],
+                  *[min(max(e.offset + e.length, 0), L) for e in ents]})
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        seg = sub(a, b)
+        if not seg:
+            continue
+        act = [e for e in ents if e.offset <= a < e.offset + e.length]
+        ce = next((e for e in act if e.type == "custom_emoji"), None)
+        if ce:
+            out.append(f'<tg-emoji emoji-id="{ce.custom_emoji_id}">{esc(seg)}</tg-emoji>')
+            continue
+        s = esc(seg)
+        for kind, (op, cl) in WRAP.items():
+            if any(e.type == kind for e in act):
+                s = op + s + cl
+        out.append(s)
+    return "".join(out)
+
+
+def post_caption(p, owner):
+    """Подпись поста. Текст уже в HTML (см. ents_to_html)."""
+    prem = is_prem(owner)
+    body = p["text"] or ""
+    if not body and p["ctype"] == "text":
+        body = P("👤 Аноним")
+    s = (P("💎 ") if prem else "") + body
+    extra = []
+    if owner["stats_on"] or not prem:
+        extra.append(P(f"👍🏻 — {owner['likes']:,} 👎🏻 — {owner['dislikes']:,}"))
+    if prem and owner["show_handle"] and owner["handle"]:
+        extra.append(f"@{esc(owner['handle'])}")
+    if extra:
+        s = (s + "\n\n" if s.strip() else "") + "\n".join(extra)
+    return s.strip()
+
+
+def chat_state(p):
+    if not p or p["expires"] <= now():
+        return "dead"
+    o = get_user(p["user_id"])
+    if not o or o["blocked"] or o["banned"]:
+        return "dead"
+    return "busy" if active_dialog(o["tg_id"]) else "free"
+
+
+def post_kb(p, viewer_tg):
+    st = chat_state(p)
+    rows = [[B("Начать чат", f"pc:{p['id']}", {"free": G, "busy": BL, "dead": R}[st], "chat")],
+            [B("Анонимное сообщение", f"pa:{p['id']}", BL, "think")],
+            [B("Пожаловаться", f"rp:p:{p['id']}", BL, "warn")]]
+    if is_staff(viewer_tg):
+        rows.append([B("Удалить пост", f"adel:{p['id']}", R, "cross")])
+    return KB(rows)
+
+
+DEAD_KB = KB([[B("Пост недоступен", "noop", R, "stop")]])
+
+
+async def send_content(chat, ct, fid, cap, kb):
+    if ct == "text":
+        return await bot.send_message(chat, cap, reply_markup=kb), []
+    fn = {"photo": bot.send_photo, "video": bot.send_video, "animation": bot.send_animation,
+          "audio": bot.send_audio, "voice": bot.send_voice}.get(ct)
+    if fn:
+        return await fn(chat, fid, caption=cap or None, reply_markup=kb), []
+    first = await (bot.send_sticker if ct == "sticker" else bot.send_video_note)(chat, fid)
+    msg = await bot.send_message(chat, cap or "👤", reply_markup=kb)
+    return msg, [first.message_id]
+
+
+async def send_post(chat, p, viewer_tg, with_kb=True):
+    owner = get_user(p["user_id"])
+    try:
+        msg, _ = await send_content(chat, p["ctype"], p["file_id"], post_caption(p, owner),
+                                    post_kb(p, viewer_tg) if with_kb else None)
+    except TelegramAPIError:
+        return None
+    if with_kb:
+        track(chat, msg.message_id, "post")
+    return msg
+
+
+def active_dialog(tg):
+    return q1("SELECT * FROM dialogs WHERE ended=0 AND (a=? OR b=?)", tg, tg)
+
+
+async def do_search(chat, tg):
+    u = get_user(tg)
+    if active_dialog(tg):
+        return await tmp(chat, "⚠️ Сначала завершите текущий диалог.")
+    n = 2 if (u["search_n"] == 2 and is_prem(u)) else 1
+    rows = q("""SELECT p.* FROM posts p JOIN users o ON o.tg_id=p.user_id
+                WHERE p.expires>? AND p.user_id!=?
+                  AND o.banned=0 AND o.blocked=0 AND o.muted_until<?
+                  AND p.id NOT IN (SELECT post_id FROM seen_posts WHERE viewer=?)
+                ORDER BY RANDOM() LIMIT ?""", now(), tg, now(), tg, n)
+    if not rows:
+        return await tmp(chat, "😔 Пока нет постов от других. Загляни позже.", 5)
+    for p in rows:
+        await send_post(chat, p, tg)
+        ex("INSERT OR IGNORE INTO seen_posts(viewer, post_id, ts) VALUES(?,?,?)", tg, p["id"], now())
+
+
+async def auto_broadcast(pid):
+    """Отправляет новый пост всем премиум-пользователям с включённым авто-получением."""
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    if not p or p["expires"] <= now():
+        return
+    rows = q("SELECT tg_id FROM users WHERE auto_on=1 AND premium_until>? AND banned=0 AND blocked=0 AND tg_id!=?",
+             now(), p["user_id"])
+    for x in rows:
+        if chat_state(p) == "dead":
+            break
+        tg = x["tg_id"]
+        if await send_post(tg, p, tg):
+            ex("INSERT OR IGNORE INTO seen_posts(viewer, post_id, ts) VALUES(?,?,?)", tg, pid, now())
+        await asyncio.sleep(0.05)
+
+
+@r.callback_query(F.data == "srch")
+async def cb_search(cb: CallbackQuery):
+    await do_search(cb.message.chat.id, cb.from_user.id)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery):
+    await cb.answer("Пост удалён или недоступен", show_alert=True)
+
+
+CT_MAP = {"text": "text", "photo": "photo", "video": "video", "animation": "animation", "audio": "audio",
+          "voice": "voice", "sticker": "sticker", "video_note": "video_note"}
+
+
+async def draft(m: Message):
+    tg = m.from_user.id
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    ct = CT_MAP.get(m.content_type.value if hasattr(m.content_type, "value") else m.content_type)
+    if not ct:
+        return await tmp(tg, "⚠️ Такой тип контента публиковать нельзя (файлы, опросы, геопозиции и т.п.).")
+    if ct != "text" and not is_prem(u):
+        return await tmp(tg, "💎 Публикация медиа доступна только с премиумом.")
+    if ct == "text":
+        raw, ents = m.text or "", m.entities
+    else:
+        raw, ents = m.caption or "", m.caption_entities
+    if len(raw) > POST_MAX:
+        return await tmp(tg, f"⚠️ Слишком длинный пост. Максимум — {POST_MAX} символов.")
+    el = now() - u["last_post"]
+    if el < POST_COOLDOWN:
+        return await tmp(tg, f"⚠️ Подождите 2 минуты перед созданием нового поста\n\nПрошло: {fmin(el)} · Осталось: {fmin(POST_COOLDOWN - el)}", 6)
+    body = ents_to_html(raw, ents, is_prem(u))
+    fid = ""
+    if ct == "photo":
+        fid = m.photo[-1].file_id
+    elif ct in ("video", "animation", "audio", "voice", "sticker", "video_note"):
+        fid = getattr(m, ct).file_id
+    kb = KB([[B("Опубликовать", "pub:ok", G, "ok")], [B("Отмена", "pub:x", R, "cross")]])
+    if raw:
+        cap = (P("💎 ") if is_prem(u) else "") + body
+    else:
+        cap = P("👤 Предпросмотр поста")
+    try:
+        msg, extra = await send_content(tg, ct, fid, cap, kb)
+    except TelegramAPIError:
+        return await tmp(tg, "⚠️ Не удалось создать предпросмотр.")
+    put_draft(tg, ct, body, fid, msg.message_id, extra)
+    track(tg, msg.message_id, "menu")
+    await del_msg(tg, m.message_id)
+
+
+@r.callback_query(F.data.startswith("pub:"))
+async def pub(cb: CallbackQuery):
+    tg = cb.from_user.id
+    d = pop_draft(tg)
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not d:
+        await del_msg(chat, mid)
+        return await cb.answer("Черновик устарел", show_alert=True)
+    for e in d["extra"]:
+        await del_msg(chat, e)
+    await del_msg(chat, mid)
+    if cb.data == "pub:x":
+        return await cb.answer("Отменено")
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await cb.answer(mt, show_alert=True)
+    if now() - u["last_post"] < POST_COOLDOWN:
+        return await cb.answer("⚠️ Подождите 2 минуты перед созданием нового поста", show_alert=True)
+    ex("DELETE FROM posts WHERE user_id=?", tg)
+    ttl = POST_TTL_PREM if is_prem(u) else POST_TTL
+    pid = ex("INSERT INTO posts(user_id, ctype, text, file_id, created, expires) VALUES(?,?,?,?,?,?)",
+             tg, d["ct"], d["text"], d["fid"], now(), now() + ttl).lastrowid
+    setu(tg, last_post=now())
+    incu(tg, "posts_cnt")
+    if d["ct"] != "text" and d["fid"]:
+        asyncio.create_task(store_media(pid, d["ct"], d["fid"]))
+    asyncio.create_task(auto_broadcast(pid))
+    await tmp(chat, f"✅ Пост опубликован. Он будет виден {ttl // 3600} ч.", 6)
+    await cb.answer()
+
+
+# ====================== ДИАЛОГИ ======================
+def quick_kb(did):
+    return KB([[B("Завершить", f"dq:end:{did}", R, "cross"), B("Письмо", f"dq:letter:{did}", BL, "mail"),
+                B("Жалоба", f"rp:d:{did}", BL, "warn")]])
+
+
+QUICK_TXT = ("💬 <b>Чат начат</b>\n\nПишите сообщения — они придут собеседнику анонимно.\n\n"
+             "Кнопки под этим сообщением: ❌ завершить · ✉️ письмо · ⚠️ жалоба")
+
+
+async def confirm_end(tg, d):
+    m = await bot.send_message(tg, P("⚠️ Вы точно хотите ЗАВЕРШИТЬ чат? Восстановить его не получится."),
+                               reply_markup=KB([[B("ДА", f"dq:yes:{d['id']}", G, "ok"), B("НЕТ", f"dq:no:{d['id']}", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+
+
+async def open_letter(tg, d, state):
+    m = await bot.send_message(tg, P("✉️ Вы можете прислать человеку возможность связаться с вами.\n\n"
+                                    "При желании отправьте записку одним сообщением, затем нажмите «Отправить письмо». "
+                                    "Чат при этом завершится."),
+                               reply_markup=KB([[B("Отправить письмо", "lt:send", G, "mail")], [B("Отмена", "lt:x", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+    await state.set_state(S.letter)
+    await state.update_data(did=d["id"], note="", mid=m.message_id)
+
+
+def rate_kb(did, tg):
+    old = q1("SELECT value FROM ratings WHERE dialog_id=? AND rater=?", did, tg)
+    v = old["value"] if old else 0
+    return KB([[B("Хорошо", f"rate:{did}:1", G if v == 1 else BL, "up"), B("Плохо", f"rate:{did}:-1", R if v == -1 else BL, "down")],
+               [B("Пожаловаться", f"rp:d:{did}", BL, "warn")], [B("Поиск", "srch", BL, "search")]])
+
+
+def closed_kb(did):
+    return KB([[B("Пожаловаться", f"rp:d:{did}", BL, "warn")], [B("Поиск", "srch", BL, "search")]])
+
+
+def dlg_kb(d, tg):
+    if not d["ended"]:
+        return quick_kb(d["id"])
+    return closed_kb(d["id"]) if (d["rate_closed"] or now() - d["ended_at"] > RATE_WINDOW) else rate_kb(d["id"], tg)
+
+
+def other(d, tg): return d["b"] if d["a"] == tg else d["a"]
+
+
+async def start_dialog(a, b, post_id=0, a_exist=None):
+    did = ex("INSERT INTO dialogs(a,b,post_id,started,last_act) VALUES(?,?,?,?,?)", a, b, post_id, now(), now()).lastrowid
+    txt = P(QUICK_TXT)
+    try:
+        mb = await bot.send_message(b, txt, reply_markup=quick_kb(did))
+    except (TelegramForbiddenError, TelegramBadRequest):
+        ex("DELETE FROM dialogs WHERE id=?", did)
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", b)
+        return None
+    ex("UPDATE dialogs SET b_msg=?, b_ded=1 WHERE id=?", mb.message_id, did)
+    try:
+        ma = await bot.send_message(a, txt, reply_markup=quick_kb(did))
+        ex("UPDATE dialogs SET a_msg=?, a_ded=1 WHERE id=?", ma.message_id, did)
+    except TelegramAPIError:
+        pass
+    if a_exist:
+        await set_kb(a_exist[0], a_exist[1], None)
+    incu(a, "dialogs_cnt"); incu(b, "dialogs_cnt")
+    return did
+
+
+async def end_dialog(did, by):
+    d = q1("SELECT * FROM dialogs WHERE id=? AND ended=0", did)
+    if not d:
+        return
+    ex("UPDATE dialogs SET ended=1, ended_at=?, ended_by=? WHERE id=?", now(), by, did)
+    for tg, mid, col in ((d["a"], d["a_msg"], "a_msg"), (d["b"], d["b_msg"], "b_msg")):
+        notice = "✅ Чат завершён." if tg == by else ("⚠️ Собеседник завершил чат." if by else "⏱ Чат завершён автоматически.")
+        full = P(notice + "\n\nОцените собеседника. Выбор можно изменить в течение 5 минут, затем кнопки станут неактивными, "
+                          "и то, что вы поставили, зачтётся.")
+        kb = rate_kb(did, tg)
+        try:
+            if not (mid and await safe_edit(tg, mid, full, kb)):
+                mid = (await bot.send_message(tg, full, reply_markup=kb)).message_id
+                ex(f"UPDATE dialogs SET {col}=? WHERE id=?", mid, did)
+            track(tg, mid, "menu")
+            await bot.send_message(tg, P(notice + "\n\nНайти новый пост можно кнопкой ниже."),
+                                   reply_markup=KB([[B("Поиск постов", "srch", G, "search")]]))
+        except TelegramAPIError:
+            pass
+
+
+@r.callback_query(F.data.startswith("pc:"))
+async def pc(cb: CallbackQuery):
+    tg = cb.from_user.id
+    pid = int(cb.data[3:])
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    mk = (cb.message.chat.id, cb.message.message_id)
+    if chat_state(p) == "dead":
+        await set_kb(*mk, DEAD_KB)
+        return await cb.answer("❌ Пост удалён или собеседник недоступен", show_alert=True)
+    if p["user_id"] == tg:
+        return await cb.answer("Это ваш пост", show_alert=True)
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await cb.answer(mt, show_alert=True)
+    if active_dialog(tg):
+        return await cb.answer("⚠️ Сначала завершите текущий диалог", show_alert=True)
+    if active_dialog(p["user_id"]):
+        await set_kb(*mk, post_kb(p, tg))
+        return await cb.answer("⏳ Собеседник сейчас общается с кем-то", show_alert=True)
+    did = await start_dialog(tg, p["user_id"], pid, a_exist=mk)
+    if not did:
+        await set_kb(*mk, DEAD_KB)
+        return await cb.answer("❌ Собеседник недоступен", show_alert=True)
+    await cb.answer("💬 Чат начат")
+
+
+def in_dlg(cb_data_did, tg):
+    d = q1("SELECT * FROM dialogs WHERE id=?", int(cb_data_did))
+    return d if d and tg in (d["a"], d["b"]) else None
+
+
+@r.callback_query(F.data.startswith("dq:"))
+async def dq(cb: CallbackQuery, state: FSMContext):
+    _, act, did = cb.data.split(":")
+    tg = cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    d = in_dlg(did, tg)
+    if not d or d["ended"]:
+        await del_msg(chat, mid)
+        return await cb.answer("Чат уже завершён", show_alert=True)
+    if act == "end":
+        await confirm_end(tg, d)
+        return await cb.answer()
+    if act == "letter":
+        await open_letter(tg, d, state)
+        return await cb.answer()
+    if act == "yes":
+        await del_msg(chat, mid)
+        await end_dialog(d["id"], tg)
+        return await cb.answer()
+    if act == "no":
+        await del_msg(chat, mid)
+    await cb.answer()
+
+
+@r.message(StateFilter(S.letter))
+async def letter_note(m: Message, state: FSMContext):
+    txt = (m.text or m.caption or "").strip()[:300]
+    if not txt:
+        return await tmp(m.chat.id, "⚠️ Записка — только текст.")
+    await state.update_data(note=txt)
+    await del_msg(m.chat.id, m.message_id)
+    await tmp(m.chat.id, "✅ Записка сохранена. Нажмите «Отправить письмо».", 3)
+
+
+@r.callback_query(F.data.startswith("lt:"))
+async def lt(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    act, tg = parts[1], cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if act == "x":
+        await state.clear()
+        await del_msg(chat, mid)
+        return await cb.answer("Отменено")
+    if act == "send":
+        data = await state.get_data()
+        await state.clear()
+        d = in_dlg(data.get("did", 0), tg) if data.get("did") else None
+        await del_msg(chat, mid)
+        if not d or d["ended"]:
+            return await cb.answer("Чат уже завершён", show_alert=True)
+        to = other(d, tg)
+        lid = ex("INSERT INTO letters(from_id,to_id,ts) VALUES(?,?,?)", tg, to, now()).lastrowid
+        note = data.get("note", "")
+        body = "🔔 С вами хочет кто-то связаться. Воспользуйтесь кнопками ниже чтобы начать чат. Вы можете игнорировать это сообщение."
+        text = P(body) + (f"\n\n<blockquote>{esc(note)}</blockquote>" if note else "")
+        try:
+            mm = await bot.send_message(to, text, reply_markup=KB([[B("Начать чат", f"lt:acc:{lid}", G, "chat")],
+                                                                    [B("Отказать", f"lt:no:{lid}", R, "cross")]]))
+            track(to, mm.message_id, "menu")
+        except TelegramAPIError:
+            pass
+        await end_dialog(d["id"], tg)
+        return await cb.answer("✉️ Письмо отправлено")
+    lid = int(parts[2])
+    L = q1("SELECT * FROM letters WHERE id=?", lid)
+    if not L or L["to_id"] != tg:
+        return await cb.answer("Недоступно", show_alert=True)
+    if act == "no":
+        await safe_edit(chat, mid, P("❌ Вы отказали."), None)
+        return await cb.answer()
+    if active_dialog(tg) or active_dialog(L["from_id"]):
+        return await cb.answer("⏳ Вы или собеседник сейчас в диалоге", show_alert=True)
+    did = await start_dialog(tg, L["from_id"], 0, a_exist=(chat, mid))
+    if not did:
+        await safe_edit(chat, mid, P("❌ Собеседник недоступен."), None)
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rate:"))
+async def rate(cb: CallbackQuery):
+    _, did, val = cb.data.split(":")
+    tg, val = cb.from_user.id, int(val)
+    d = in_dlg(did, tg)
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not d or not d["ended"]:
+        return await cb.answer("Оценивать можно только после конца диалога", show_alert=True)
+    if now() - d["ended_at"] > RATE_WINDOW:
+        await set_kb(chat, mid, closed_kb(d["id"]))
+        return await cb.answer("⌛ Время для оценки истекло — выбор зачтён", show_alert=True)
+    target = other(d, tg)
+    old = q1("SELECT value FROM ratings WHERE dialog_id=? AND rater=?", d["id"], tg)
+    if old and old["value"] == val:
+        return await cb.answer("Этот выбор уже сохранён")
+    if old:
+        incu(target, "likes" if old["value"] == 1 else "dislikes", -1)
+    incu(target, "likes" if val == 1 else "dislikes", 1)
+    ex("INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?)", d["id"], tg, target, val, now())
+    await set_kb(chat, mid, rate_kb(d["id"], tg))
+    await cb.answer("✅ Оценка сохранена. Изменить можно в течение 5 минут после конца диалога.")
+
+
+# ====================== ЖАЛОБЫ ======================
+def report_kb(kind, ref):
+    rows = [[B(t, f"rc:{kind}:{ref}:{i}", BL)] for i, t in enumerate(REASONS)]
+    rows.append([B("Отмена", f"rx:{kind}:{ref}", R, "cross")])
+    return KB(rows)
+
+
+def restore_kb(kind, ref, tg):
+    if kind == "p":
+        p = q1("SELECT * FROM posts WHERE id=?", int(ref))
+        return post_kb(p, tg) if p and chat_state(p) != "dead" else DEAD_KB
+    if kind == "d":
+        d = q1("SELECT * FROM dialogs WHERE id=?", int(ref))
+        return dlg_kb(d, tg) if d else None
+    a = q1("SELECT * FROM anons WHERE id=?", int(ref))
+    return anon_kb(a) if a else None
+
+
+@r.callback_query(F.data.startswith("rp:"))
+async def rp(cb: CallbackQuery):
+    _, kind, ref = cb.data.split(":")
+    await set_kb(cb.message.chat.id, cb.message.message_id, report_kb(kind, ref))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rx:"))
+async def rx(cb: CallbackQuery):
+    _, kind, ref = cb.data.split(":")
+    await set_kb(cb.message.chat.id, cb.message.message_id, restore_kb(kind, ref, cb.from_user.id))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rc:"))
+async def rc(cb: CallbackQuery):
+    _, kind, ref, i = cb.data.split(":")
+    tg = cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    post_id = 0
+    if kind == "p":
+        p = q1("SELECT * FROM posts WHERE id=?", int(ref))
+        if not p:
+            await set_kb(chat, mid, DEAD_KB)
+            return await cb.answer("Пост уже удалён", show_alert=True)
+        target, post_id = p["user_id"], p["id"]
+    elif kind == "d":
+        d = q1("SELECT * FROM dialogs WHERE id=?", int(ref))
+        if not d or tg not in (d["a"], d["b"]):
+            return await cb.answer("Недоступно", show_alert=True)
+        target = other(d, tg)
+    else:
+        a = q1("SELECT * FROM anons WHERE id=?", int(ref))
+        if not a:
+            return await cb.answer("Недоступно", show_alert=True)
+        target = a["from_id"]
+    await set_kb(chat, mid, restore_kb(kind, ref, tg))
+    if q1("SELECT 1 FROM reports WHERE reporter=? AND target=? AND status='open'", tg, target):
+        return await cb.answer("Вы уже отправили жалобу на этого пользователя", show_alert=True)
+    rid = ex("INSERT INTO reports(reporter,target,reason,kind,post_id,created) VALUES(?,?,?,?,?,?)",
+             tg, target, REASONS[int(i)], kind, post_id, now()).lastrowid
+    await cb.answer("✅ Жалоба отправлена администрации")
+    rep_row = q1("SELECT * FROM reports WHERE id=?", rid)
+    for s_ in staff_ids():
+        await send_report_card(s_, rep_row)
+    if kind == "d":
+        await send_dialog_log(int(ref), rid, tg, target)
+
+
+async def send_dialog_log(did, rid, reporter, target):
+    rows = q("SELECT * FROM chatlog WHERE dialog_id=? ORDER BY ts", did)
+    if rows:
+        who = {reporter: "ЖАЛОБЩИК", target: "НА КОГО ЖАЛОБА"}
+        uid = {t: get_user(t)["uid"] for t in who}
+        lines = [f"Жалоба #{rid} · диалог #{did} · {fdt(now())}", f"ЖАЛОБЩИК: {uid[reporter]} ({reporter})",
+                 f"НА КОГО ЖАЛОБА: {uid[target]} ({target})", ""]
+        for x in rows:
+            body = x["text"] or ""
+            tag = "" if x["ctype"] == "text" else f"[{x['ctype']}] "
+            lines.append(f"[{datetime.fromtimestamp(x['ts'], TZ).strftime('%H:%M:%S')}] {who.get(x['sender'], x['sender'])}: {tag}{body}")
+        data = "\n".join(lines).encode("utf-8")
+        for s_ in staff_ids():
+            try:
+                await bot.send_document(s_, BufferedInputFile(data, filename=f"dialog_{did}_report_{rid}.txt"),
+                                        caption=f"📄 Диалог по жалобе #{rid}")
+            except TelegramAPIError:
+                pass
+    ex("DELETE FROM chatlog WHERE dialog_id=?", did)
+
+
+def report_kb_staff(rid):
+    return KB([[B("Предупреждение", f"ar:w:{rid}", BL, "warn"), B("Страйк", f"ar:s:{rid}", BL, "stop")],
+               [B("Бан", f"ar:b:{rid}", R, "stop"), B("Удалить пост", f"ar:dp:{rid}", R, "cross")],
+               [B("Закрыть", f"ar:c:{rid}", G, "ok")]])
+
+
+async def send_report_card(chat, rep):
+    tgt, rpt = get_user(rep["target"]), get_user(rep["reporter"])
+    kinds = {"p": "пост", "d": "диалог", "a": "анонимное сообщение"}
+    if rep["kind"] == "p" and rep["post_id"]:
+        p = q1("SELECT * FROM posts WHERE id=?", rep["post_id"])
+        if p:
+            await send_post(chat, p, chat, with_kb=False)
+    text = T("⚠️ <b>Жалоба #{id}</b> ({k})\nПричина: {r}\n\nОт: {ru} · <code>{rt}</code> · {rn}\n"
+             "На: {tu} · <code>{tt}</code> · {tn}\nНарушения цели — {sq}",
+             id=rep["id"], k=kinds.get(rep["kind"], "?"), r=rep["reason"], ru=rpt["uid"], rt=rpt["tg_id"], rn=uname(rpt),
+             tu=tgt["uid"], tt=tgt["tg_id"], tn=uname(tgt), sq=squares(tgt["warns"]))
+    try:
+        m = await bot.send_message(chat, text, reply_markup=report_kb_staff(rep["id"]))
+        track(chat, m.message_id, "menu")
+    except TelegramAPIError:
+        pass
+
+
+@r.callback_query(F.data.startswith("ar:"), Staff())
+async def ar(cb: CallbackQuery, state: FSMContext):
+    _, act, rid = cb.data.split(":")
+    rep = q1("SELECT * FROM reports WHERE id=?", int(rid))
+    if not rep:
+        return await cb.answer("Жалоба не найдена", show_alert=True)
+    if act == "o":
+        await send_report_card(cb.from_user.id, rep)
+        return await cb.answer()
+    if rep["status"] != "open":
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Уже обработано", show_alert=True)
+    if act == "c":
+        ex("UPDATE reports SET status='closed', handled_by=? WHERE id=?", cb.from_user.id, rep["id"])
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Закрыто")
+    names = {"w": "текст предупреждения", "s": "причину страйка", "b": "причину бана", "dp": "причину удаления поста"}
+    await state.set_state(S.adm)
+    await state.update_data(act=act, target=rep["target"], rid=rep["id"])
+    await cb.message.answer(P(f"✍️ Напишите {names[act]} — пользователь получит её цитатой. «-» — без причины, /cancel — отмена."))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("adel:"), Staff())
+async def adel(cb: CallbackQuery, state: FSMContext):
+    p = q1("SELECT * FROM posts WHERE id=?", int(cb.data[5:]))
+    if not p:
+        await set_kb(cb.message.chat.id, cb.message.message_id, DEAD_KB)
+        return await cb.answer("Пост уже удалён", show_alert=True)
+    await state.set_state(S.adm)
+    await state.update_data(act="dp", target=p["user_id"], rid=0)
+    await cb.message.answer("✍️ Причина удаления поста (можно «-» без причины, /cancel — отмена):")
+    await cb.answer()
+
+
+@r.message(StateFilter(S.adm), F.text, Staff())
+async def adm_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    reason = "" if m.text.strip() == "-" else m.text.strip()
+    res = await perform(d["act"], d["target"], reason)
+    if d.get("rid"):
+        ex("UPDATE reports SET status='done', handled_by=? WHERE id=?", m.from_user.id, d["rid"])
+    if d.get("sid"):
+        ex("UPDATE support SET status='closed', text='' WHERE id=?", d["sid"])
+    await m.answer(res)
+
+
+# ====================== АНОНИМНЫЕ СООБЩЕНИЯ ПОД ПОСТОМ ======================
+def anon_kb(a):
+    st = "dead" if get_user(a["from_id"])["blocked"] else ("busy" if active_dialog(a["from_id"]) else "free")
+    return KB([[B("Начать чат", f"ac:{a['id']}", {"free": G, "busy": BL, "dead": R}[st], "chat")],
+               [B("Пожаловаться", f"rp:a:{a['id']}", BL, "warn")]])
+
+
+@r.callback_query(F.data.startswith("pa:"))
+async def pa(cb: CallbackQuery, state: FSMContext):
+    tg = cb.from_user.id
+    p = q1("SELECT * FROM posts WHERE id=?", int(cb.data[3:]))
+    if chat_state(p) == "dead":
+        await set_kb(cb.message.chat.id, cb.message.message_id, DEAD_KB)
+        return await cb.answer("❌ Пост недоступен", show_alert=True)
+    if p["user_id"] == tg:
+        return await cb.answer("Это ваш пост", show_alert=True)
+    if not get_user(p["user_id"])["anon_on"]:
+        return await cb.answer("🔕 Автор отключил анонимные сообщения", show_alert=True)
+    if mt := mute_text(get_user(tg)):
+        return await cb.answer(mt, show_alert=True)
+    if now() - ANON_CD.get(tg, 0) < 30:
+        return await cb.answer("⏳ Подождите немного перед следующим сообщением", show_alert=True)
+    m = await cb.message.answer(P("💭 Напишите анонимное сообщение автору поста. Одним сообщением."),
+                                reply_markup=KB([[B("Отмена", "pax", R, "cross")]]))
+    track(cb.message.chat.id, m.message_id, "menu")
+    await state.set_state(S.anon)
+    await state.update_data(pid=p["id"], mid=m.message_id)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "pax")
+async def pax(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await del_msg(cb.message.chat.id, cb.message.message_id)
+    await cb.answer("Отменено")
+
+
+@r.message(StateFilter(S.anon))
+async def anon_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    tg = m.from_user.id
+    text = (m.text or m.caption or "").strip()
+    if not text:
+        return await tmp(tg, "⚠️ Анонимное сообщение — только текст.")
+    await state.clear()
+    text = text[:500]
+    await del_msg(tg, m.message_id)
+    p = q1("SELECT * FROM posts WHERE id=?", d["pid"])
+    if chat_state(p) == "dead":
+        await del_msg(tg, d["mid"])
+        return await tmp(tg, "❌ Пост уже недоступен.")
+    aid = ex("INSERT INTO anons(from_id,to_id,post_id,ts) VALUES(?,?,?,?)", tg, p["user_id"], p["id"], now()).lastrowid
+    ANON_CD[tg] = now()
+    a = q1("SELECT * FROM anons WHERE id=?", aid)
+    try:
+        mm = await bot.send_message(p["user_id"], T("💭 <b>Анонимное сообщение к вашему посту</b>\n\n<blockquote>{t}</blockquote>", t=text),
+                                    reply_markup=anon_kb(a))
+        track(p["user_id"], mm.message_id, "menu")
+        res = "✅ Отправлено."
+    except TelegramAPIError:
+        res = "❌ Не удалось доставить."
+    await safe_edit(tg, d["mid"], P(res), None)
+    del_later(tg, d["mid"], 3)
+
+
+@r.callback_query(F.data.startswith("ac:"))
+async def ac(cb: CallbackQuery):
+    tg = cb.from_user.id
+    a = q1("SELECT * FROM anons WHERE id=?", int(cb.data[3:]))
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not a or a["to_id"] != tg:
+        return await cb.answer("Недоступно", show_alert=True)
+    if active_dialog(tg):
+        return await cb.answer("⚠️ Сначала завершите текущий диалог", show_alert=True)
+    if active_dialog(a["from_id"]):
+        await set_kb(chat, mid, anon_kb(a))
+        return await cb.answer("⏳ Собеседник сейчас общается с кем-то", show_alert=True)
+    did = await start_dialog(tg, a["from_id"], 0, a_exist=(chat, mid))
+    if not did:
+        await set_kb(chat, mid, None)
+        return await cb.answer("❌ Собеседник недоступен", show_alert=True)
+    await cb.answer("💬 Чат начат")
+
+
+# ====================== МЕНЮ-НАВИГАЦИЯ ======================
+@r.callback_query(F.data.regexp(r"^(m|s):"))
+async def nav(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    tg = cb.from_user.id
+    u = get_user(tg)
+    kind, act = cb.data.split(":")
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if kind == "m":
+        if act == "main":
+            t, k = v_main(tg)
+        elif act == "profile":
+            t, k = v_profile(tg)
+        elif act == "rules":
+            t, k = P(RULES_TXT), KB([BACK("m:main")])
+        elif act == "settings":
+            t, k = v_settings()
+        elif act == "prem":
+            t, k = v_prem()
+        elif act == "ref":
+            t, k = await v_ref(tg)
+        elif act == "adm":
+            if not is_admin(tg):
+                return await cb.answer()
+            t, k = v_admin()
+        elif act == "promo":
+            await state.set_state(S.promo)
+            await state.update_data(mid=mid)
+            t, k = P("🚀 Чтобы активировать промокод введи его снизу."), KB([BACK("m:main")])
+        elif act == "req":
+            if not is_staff(tg):
+                return await cb.answer()
+            rows = q("SELECT * FROM support WHERE status='open' ORDER BY id LIMIT 20")
+            t = P(f"🕵🏻‍♂️ <b>Запросы</b>\n\nОткрытых: {len(rows)}")
+            k = KB([[B(f"Запрос #{x['id']} · {get_user(x['user_id'])['uid']}", f"sq:o:{x['id']}", BL, "agent")] for x in rows]
+                   + [BACK("m:main")])
+        else:
+            return await cb.answer()
+    else:
+        if act == "support":
+            el = now() - u["last_support"]
+            if el < SUPPORT_COOLDOWN:
+                return await cb.answer(f"⏳ Следующее обращение через {fmin(SUPPORT_COOLDOWN - el)}", show_alert=True)
+            await state.set_state(S.support)
+            await state.update_data(mid=mid)
+            t = P("🕵🏻‍♂️ Задай свой вопрос и вам ответит агент поддержки.\n\nСвязываться можно раз в 10 минут. Пишите все в одном сообщении.")
+            k = KB([BACK("m:settings")])
+        elif act == "anon":
+            t, k = v_anon(u)
+        elif act == "auto":
+            t, k = v_auto(u)
+        elif act == "prem":
+            t, k = v_prem()
+        elif act == "search":
+            t, k = v_search(u)
+        elif act == "stats":
+            t, k = v_stats(u)
+        else:
+            return await cb.answer()
+    await show(cb, t, k)
+    await cb.answer()
+
+
+@r.callback_query(F.data.regexp(r"^(t:|sn:)"))
+async def toggles(cb: CallbackQuery):
+    tg = cb.from_user.id
+    u = get_user(tg)
+    if cb.data == "t:anon":
+        setu(tg, anon_on=0 if u["anon_on"] else 1)
+        t, k = v_anon(get_user(tg))
+    elif cb.data == "t:auto":
+        if not u["auto_on"] and not is_prem(u):
+            return await cb.answer("💎 Авто-получение постов доступно с премиумом", show_alert=True)
+        setu(tg, auto_on=0 if u["auto_on"] else 1)
+        t, k = v_auto(get_user(tg))
+    elif cb.data == "t:stats":
+        if u["stats_on"] and not is_prem(u):
+            return await cb.answer("💎 Отключить статистику под постом можно только с премиумом", show_alert=True)
+        setu(tg, stats_on=0 if u["stats_on"] else 1)
+        t, k = v_stats(get_user(tg))
+    else:
+        n = int(cb.data[3:])
+        if n == 2 and not is_prem(u):
+            return await cb.answer("💎 Поиск по двум постам доступен с премиумом", show_alert=True)
+        setu(tg, search_n=n)
+        t, k = v_search(get_user(tg))
+    await show(cb, t, k)
+    await cb.answer()
+
+
+# ====================== ЮЗ (ПРОФИЛЬ) ======================
+@r.callback_query(F.data.in_({"hd:change", "hd:show", "hd:x"}))
+async def hd_cb(cb: CallbackQuery, state: FSMContext):
+    tg = cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if cb.data == "hd:x":
+        await state.clear()
+        await del_msg(chat, mid)
+        return await cb.answer("Отменено")
+    if cb.data == "hd:change":
+        u = get_user(tg)
+        await state.set_state(S.handle_in)
+        m = await bot.send_message(chat, P(f"🏷 Введите новый юз: 5–16 символов, английские буквы, цифры и «_». "
+                                          f"Начинается с буквы.\n\nСмена стоит {handle_price()} ⭐ Telegram Stars.\n"
+                                          f"Сейчас: @{esc(u['handle'] or '—')}"),
+                                   reply_markup=KB([[B("Отмена", "hd:x", R, "cross")]]))
+        track(chat, m.message_id, "menu")
+        return await cb.answer()
+    # hd:show — показывать юз в постах (только с премиумом)
+    u = get_user(tg)
+    if not is_prem(u):
+        return await cb.answer("💎 Показ юза в постах доступен с премиумом", show_alert=True)
+    setu(tg, show_handle=0 if u["show_handle"] else 1)
+    t, k = v_profile(tg)
+    await show(cb, t, k)
+    await cb.answer()
+
+
+@r.message(StateFilter(S.handle_in), F.text)
+async def handle_in(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    h = (m.text or "").strip().lstrip("@")
+    if not handle_ok(h):
+        return await tmp(m.chat.id, "⚠️ Юз: 5–16 символов, английские буквы, цифры и «_», начинается с буквы.", 4)
+    if not handle_free(h, except_tg=tg):
+        return await tmp(m.chat.id, "❌ Этот юз уже занят. Выберите другой.", 4)
+    await state.clear()
+    await del_msg(m.chat.id, m.message_id)
+    price = handle_price()
+    await bot.send_invoice(tg, title=f"Смена юза на @{h}", description="Смена юза в профиле AnonBit",
+                           payload=f"hd:{tg}:{h}", currency="XTR",
+                           prices=[LabeledPrice(label=f"Смена юза на @{h}", amount=price)])
+
+
+# ====================== ПРОМОКОДЫ ======================
+@r.message(StateFilter(S.promo))
+async def promo_in(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    u = get_user(tg)
+    code = (m.text or "").strip().lower()
+    await del_msg(tg, m.message_id)
+    wait = u["promo_fail"] + 60 - now()
+    if wait > 0:
+        return await tmp(tg, "⚠️ Попробуйте снова через 1 минуту.", 3)
+    pr = q1("SELECT * FROM promos WHERE code=?", code) if code else None
+    ok = (pr and pr["uses_left"] > 0 and not q1("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", code, tg)
+          and (not pr["target"] or pr["target"] == tg))
+    if not ok:
+        setu(tg, promo_fail=now())
+        return await tmp(tg, "❌ Промокод неверный", 1.5)
+    ex("UPDATE promos SET uses_left=uses_left-1 WHERE code=?", code)
+    ex("INSERT INTO promo_uses VALUES(?,?)", code, tg)
+    apply_kind(tg, pr["kind"])
+    await state.clear()
+    await tmp(tg, T("✅ Промокод активирован!\n\n💎 Премиум: {p}", p=prem_line(get_user(tg))), 6)
+    t, k = v_main(tg)
+    await send_menu(tg, t, k)
+
+
+# ====================== ПОДДЕРЖКА ======================
+@r.message(StateFilter(S.support))
+async def support_in(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    d = await state.get_data()
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    if now() - u["last_support"] < SUPPORT_COOLDOWN:
+        await state.clear()
+        return await tmp(tg, "⏳ Связываться можно раз в 10 минут.")
+    await state.clear()
+    text = (m.text or m.caption or "").strip()[:1500] or f"[{m.content_type}]"
+    sid = ex("INSERT INTO support(user_id, text, created) VALUES(?,?,?)", tg, text, now()).lastrowid
+    setu(tg, last_support=now())
+    await safe_edit(tg, d["mid"], P(f"Запрос #️⃣{kc(sid)} принят в обработку. Время ответа от 1 минуты до 24 часов."),
+                    KB([BACK("m:settings")]))
+    if m.text:
+        await del_msg(tg, m.message_id)
+    for s in staff_ids():
+        await send_support_card(s, sid)
+        if not m.text:
+            try:
+                await m.copy_to(s)
+            except TelegramAPIError:
+                pass
+
+
+def support_kb(sid):
+    return KB([[B("Ответить", f"sq:r:{sid}", G, "mail")],
+               [B("Предупредить", f"sq:w:{sid}", BL, "warn"), B("Забанить", f"sq:b:{sid}", R, "stop")],
+               [B("Закрыть", f"sq:c:{sid}", BL, "ok")]])
+
+
+async def send_support_card(chat, sid):
+    s = q1("SELECT * FROM support WHERE id=?", sid)
+    if not s:
+        return
+    u = get_user(s["user_id"])
+    t = T("🕵🏻‍♂️ <b>Запрос #{id}</b>\n\nОт: {un} · TG ID: <code>{tg}</code> · ID: <code>{uid}</code>\n\n<blockquote>{t}</blockquote>",
+          id=sid, un=uname(u), tg=u["tg_id"], uid=u["uid"], t=s["text"] or "—")
+    try:
+        m = await bot.send_message(chat, t, reply_markup=support_kb(sid))
+        track(chat, m.message_id, "menu")
+    except TelegramAPIError:
+        pass
+
+
+@r.callback_query(F.data.startswith("sq:"), Staff())
+async def sq(cb: CallbackQuery, state: FSMContext):
+    _, act, sid = cb.data.split(":")
+    s = q1("SELECT * FROM support WHERE id=?", int(sid))
+    if not s:
+        return await cb.answer("Не найдено", show_alert=True)
+    if act == "o":
+        await send_support_card(cb.from_user.id, s["id"])
+        return await cb.answer()
+    if s["status"] != "open":
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Уже обработано", show_alert=True)
+    if act == "c":
+        ex("UPDATE support SET status='closed', text='', answered_by=? WHERE id=?", cb.from_user.id, s["id"])
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Закрыто")
+    if act == "r":
+        await state.set_state(S.reply)
+        await state.update_data(sid=s["id"])
+        await cb.message.answer(P(f"✍️ Напишите ответ на запрос #️⃣{kc(s['id'])} (/cancel — отмена):"))
+        return await cb.answer()
+    await state.set_state(S.adm)
+    await state.update_data(act=act, target=s["user_id"], rid=0, sid=s["id"])
+    await cb.message.answer("✍️ Напишите текст/причину — пользователь получит её цитатой («-» без причины, /cancel — отмена):")
+    await cb.answer()
+
+
+@r.message(StateFilter(S.reply), F.text, Staff())
+async def reply_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    s = q1("SELECT * FROM support WHERE id=?", d["sid"])
+    if not s or s["status"] != "open":
+        return await m.answer("Запрос уже обработан.")
+    ok = await notify(s["user_id"], T(f"Запрос #️⃣{kc(s['id'])}\n\n<blockquote>{{t}}</blockquote>", t=m.text))
+    ex("UPDATE support SET status='answered', text='', answered_by=? WHERE id=?", m.from_user.id, s["id"])
+    await m.answer("✅ Ответ отправлен." if ok else "✅ Ответ сохранён — придёт после запуска бота пользователем.")
+
+
+# ====================== ОПЛАТА (TELEGRAM STARS) ======================
+@r.callback_query(F.data.startswith("buy:"))
+async def buy(cb: CallbackQuery):
+    days = int(cb.data[4:])
+    if days not in PREM_DAYS:
+        return await cb.answer()
+    tg = cb.from_user.id
+    price = prem_price(days)
+    await bot.send_invoice(tg, title=f"Премиум AnonBit — {days // 30} мес", description="Премиум-возможности в боте",
+                           payload=f"prem:{tg}:{days}", currency="XTR",
+                           prices=[LabeledPrice(label=f"Премиум {days // 30} мес", amount=price)])
+    await cb.answer("Чек создан ⬇️")
+
+
+@r.pre_checkout_query()
+async def pre_checkout(q_: PreCheckoutQuery):
+    tg = q_.from_user.id
+    u = get_user(tg)
+    if u and u["banned"] and tg not in ADMINS:
+        return await q_.answer(ok=False, error_message="Вы заблокированы.")
+    parts = q_.invoice_payload.split(":")
+    if parts[0] == "hd" and len(parts) == 3 and not handle_free(parts[2], except_tg=tg):
+        return await q_.answer(ok=False, error_message="Этот юз уже занят.")
+    await q_.answer(ok=True)
+
+
+@r.message(F.successful_payment)
+async def paid(m: Message):
+    pl = m.successful_payment.invoice_payload.split(":")
+    tg = m.from_user.id
+    if pl[0] == "prem":
+        add_premium(tg, days=int(pl[2]))
+        await m.answer(T("💎 Премиум активирован!\n\nАктивен до: {d}", d=fdt(get_user(tg)["premium_until"])))
+    elif pl[0] == "hd" and len(pl) == 3:
+        if set_handle(tg, pl[2]):
+            await m.answer(T("🏷 Юз изменён: @{h_h}", h_h=pl[2]))
+        else:
+            await m.answer("❌ Юз уже занят. Оплата получена, обратитесь к администрации.")
+
+
+# ====================== my_chat_member ======================
+@r.my_chat_member()
+async def mcm(ev: ChatMemberUpdated):
+    if ev.chat.type != "private":
+        return
+    tg = ev.from_user.id
+    if ev.new_chat_member.status in (ChatMemberStatus.KICKED, ChatMemberStatus.LEFT):
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", tg)
+        d = active_dialog(tg)
+        if d:
+            await end_dialog(d["id"], 0)
+    elif ev.new_chat_member.status == ChatMemberStatus.MEMBER:
+        ex("UPDATE users SET blocked=0 WHERE tg_id=?", tg)
+
+
+# ====================== ОБЩИЙ ОБРАБОТЧИК: чат / пост ======================
+RELAY_BLOCK = {"document", "poll", "location", "venue", "contact", "dice", "game", "invoice"}
+MEDIA_TYPES = {"photo", "video", "animation", "sticker", "video_note", "voice", "audio"}
+MEDIA_MIN_MSGS = 3
+
+
+@r.message(F.chat.type == "private")
+async def general(m: Message):
+    """Должен быть последним обработчиком сообщений: всё, что не поймано выше, — текст поста или сообщение в чат."""
+    if m.text and m.text.startswith("/"):
+        return
+    tg = m.from_user.id
+    d = active_dialog(tg)
+    ctype = m.content_type.value if hasattr(m.content_type, "value") else m.content_type
+    if not d:
+        return await draft(m)
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    if ctype in RELAY_BLOCK:
+        return await tmp(tg, "⚠️ Такой тип сообщений в чате отправлять нельзя.", 3)
+    if ctype in MEDIA_TYPES and (d["a_cnt"] < MEDIA_MIN_MSGS or d["b_cnt"] < MEDIA_MIN_MSGS):
+        return await tmp(tg, "⚠️ Медиа, стикеры и гифки можно отправлять, когда каждый из собеседников написал минимум по 3 сообщения.", 5)
+    to = other(d, tg)
+    try:
+        await m.copy_to(to)
+    except (TelegramForbiddenError, TelegramBadRequest):
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", to)
+        await end_dialog(d["id"], 0)
+        return
+    col = "a_cnt" if tg == d["a"] else "b_cnt"
+    ex(f"UPDATE dialogs SET last_act=?, had_msg=1, {col}={col}+1 WHERE id=?", now(), d["id"])
+    ex("INSERT INTO chatlog VALUES(?,?,?,?,?)", d["id"], tg, now(), ctype, (m.text or m.caption or "")[:4000])
+    incu(tg, "msgs")
+
+
+# ====================== MIDDLEWARE ======================
+class Gate(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        fu = event.from_user
+        if fu is None:
+            return
+        chat = event.chat if isinstance(event, Message) else (event.message.chat if event.message else None)
+        if chat is not None and chat.type != "private":
+            return
+        u = ensure_user(fu)
+        data["u"] = u
+        if u["banned"] and fu.id not in ADMINS:
+            if isinstance(event, CallbackQuery):
+                await event.answer("🚫 Вы заблокированы навсегда.", show_alert=True)
+            else:
+                await event.answer(P("🚫 Вы заблокированы навсегда."))
+            return
+        if needs_captcha(u):
+            if u["captcha_deadline"] and u["captcha_deadline"] < now():
+                await do_ban(fu.id, "Капча не пройдена за 12 часов")
+                return
+            is_cap = isinstance(event, CallbackQuery) and (event.data or "").startswith("cap:")
+            is_start = isinstance(event, Message) and (event.text or "").startswith("/start")
+            if not (is_cap or is_start):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("🤖 Сначала пройдите проверку: отправьте /start", show_alert=True)
+                else:
+                    await tmp(fu.id, "🤖 Сначала пройдите проверку на робота — отправьте /start", 5)
+                return
+        if isinstance(event, CallbackQuery) and event.message:
+            ex("UPDATE tracked SET ts=? WHERE chat_id=? AND msg_id=? AND kind!='panel'", now(), event.message.chat.id, event.message.message_id)
+        return await handler(event, data)
+
+
+# ====================== ФОНОВЫЕ ЗАДАЧИ ======================
+async def expire_msg(chat, mid):
+    await safe_edit(chat, mid, P("⚠️ Сообщение неактивно и будет удалено через 5 сек."), None)
+    await asyncio.sleep(5)
+    await del_msg(chat, mid)
+
+
+async def janitor():
     while True:
         try:
-            updates = await api('getUpdates', {
-                'offset': offset, 'timeout': 25,
-                'allowed_updates': ['message', 'widget_query', 'shared_widget_query']
-            })
-            for up in updates:
-                offset = up['update_id'] + 1
-                if 'message' in up: await handle_text(up['message'])
-                elif 'widget_query' in up: await widget_action(up['widget_query'])
-                elif 'shared_widget_query' in up: await widget_action(up['shared_widget_query'])
-        except asyncio.CancelledError: raise
+            t = now()
+            ex("DELETE FROM posts WHERE expires<=?", t)
+            sweep_media()
+            ex("DELETE FROM seen_posts WHERE post_id NOT IN (SELECT id FROM posts)")
+            ex("DELETE FROM chatlog WHERE dialog_id IN (SELECT id FROM dialogs WHERE ended=1 AND ended_at<?)", t - RATE_WINDOW)
+            # премиум истёк -> платные функции возвращаются к бесплатным значениям
+            ex("UPDATE users SET auto_on=0, search_n=1, stats_on=1, show_handle=0 "
+               "WHERE premium_until>0 AND premium_until<=? AND (auto_on=1 OR search_n=2 OR stats_on=0 OR show_handle=1)", t)
+            for d in q("SELECT * FROM dialogs WHERE ended=0 AND had_msg=0"):
+                age = t - d["started"]
+                if age >= 300:
+                    await end_dialog(d["id"], 0)
+                elif age >= 180 and not d["warned"]:
+                    ex("UPDATE dialogs SET warned=1 WHERE id=?", d["id"])
+                    for tg in (d["a"], d["b"]):
+                        try:
+                            await bot.send_message(tg, P("⚠️ Если ни один собеседник не напишет сообщение, то чат автоматически завершится через 2 минуты."))
+                        except TelegramAPIError:
+                            pass
+            for d in q("SELECT * FROM dialogs WHERE ended=1 AND rate_closed=0 AND ended_at<?", t - RATE_WINDOW):
+                ex("UPDATE dialogs SET rate_closed=1 WHERE id=?", d["id"])
+                for tg, mid in ((d["a"], d["a_msg"]), (d["b"], d["b_msg"])):
+                    if mid:
+                        await set_kb(tg, mid, closed_kb(d["id"]))
+            for x in q("SELECT * FROM tracked WHERE ts<? AND kind!='panel'", t - IDLE_TTL):
+                ex("DELETE FROM tracked WHERE chat_id=? AND msg_id=?", x["chat_id"], x["msg_id"])
+                asyncio.create_task(expire_msg(x["chat_id"], x["msg_id"]))
         except Exception:
-            logging.exception("Polling error"); await asyncio.sleep(2)
+            log.exception("janitor")
+        await asyncio.sleep(10)
+
+
+@r.errors()
+async def on_error(ev):
+    log.exception("Handler error: %s", ev.exception)
+    return True
+
 
 async def main():
-    global session
-    init_db()
-    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35))
+    logging.basicConfig(level=logging.INFO)
+    log.info("База данных: %s · Бэкап: %s", DB_FILE, BACKUP_DIR)
+    dp = Dispatcher(storage=SqliteStorage())
+    r.message.outer_middleware(Gate())
+    r.callback_query.outer_middleware(Gate())
+    dp.include_router(r)
     try:
-        me = await api('getMe')
-        logging.info("PikGame started: @%s", me.get('username'))
-        await poll()
-    finally: await session.close()
+        me = await bot.get_me()
+        log.info("Бот запущен: @%s", me.username)
+    except Exception:
+        log.exception("Не удалось подключиться к Telegram — проверьте BOT_TOKEN")
+        raise
+    asyncio.create_task(janitor())
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     asyncio.run(main())
