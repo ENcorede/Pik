@@ -4,13 +4,11 @@
 AnonBit — анонимные посты и приватные диалоги 1:1 (Telegram-бот, один файл).
 
 Установка:   pip install -U "aiogram>=3.25"
-Темы:        в @BotFather → ваш бот → Bot Settings → Threaded Mode (включить режим тем в личке).
-             General = меню, рассылки, оценки. Каждый чат = отдельная тема с названием из 6 эмодзи.
 Запуск:      BOT_TOKEN=123:ABC python anonbit.py
 База:        anon.bd (SQLite). Сообщения чатов из диалогов НЕ сохраняются.
              Медиа активных постов хранится в backup/media и удаляется по истечении поста.
 """
-import asyncio, html, json, logging, math, os, random, re, secrets, shutil, sqlite3, string, time, unicodedata, zipfile
+import asyncio, html, json, logging, math, os, random, re, secrets, shutil, sqlite3, string, time, zipfile
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
@@ -36,19 +34,16 @@ os.makedirs(IMPORT_DIR, exist_ok=True)
 MEDIA_EXT = {"photo": ".jpg", "video": ".mp4", "animation": ".mp4", "audio": ".mp3",
              "voice": ".ogg", "sticker": ".webp", "video_note": ".mp4"}
 TZ = timezone(timedelta(hours=3))
-POST_MAX = 400          # максимум символов в посте
-TEXT_MAX = 400          # максимум символов: анонимные сообщения, записки в письмах, обращения в поддержку
-MSG_MAX = 400           # максимум символов в одном сообщении внутри чата
+POST_MAX = 400
 POST_TTL = 12 * 3600
 POST_TTL_PREM = 16 * 3600
 POST_COOLDOWN = 120
 SUPPORT_COOLDOWN = 600
 RATE_WINDOW = 300
 IDLE_TTL = 3600
-MAX_CHATS = 5              # одновременных чатов без премиума
-MAX_CHATS_PREM = 30        # одновременных чатов с премиумом
-CHAT_IDLE = 12 * 3600      # чат удаляется, если собеседник не ответил (без премиума)
-CHAT_IDLE_PREM = 24 * 3600  # то же, если у кого-то из двоих есть премиум
+CHAT_TIMEOUT = 12 * 3600
+CHAT_TIMEOUT_PREM = 24 * 3600
+FORUM_CHAT_ID = int(os.getenv("FORUM_CHAT_ID", "0") or 0)  # ID супергруппы с включёнными темами
 PREM_PRICES = {30: 100, 60: 150, 90: 250}
 PREM_FOREVER = 4102444800
 MAX_WARNS = 5
@@ -61,31 +56,6 @@ CAPTCHA_EMOJIS = ["🐸","🐲","🐊","🫎","🦊","🐺","🐱","🐶","🐭"
 PRIZE_OPTS = [(30, "1 мес"), (60, "2 мес"), (90, "3 мес"), (180, "6 мес"), (365, "1 год"), (730, "2 года")]
 PRIZE_LBL = {d: t for d, t in PRIZE_OPTS}
 REF_EMOJI_ID = "5188337845235920799"
-
-
-def _build_chat_emojis():
-    """Пул эмодзи для названий тем-чатов (всё, что рисуется на Android как цветной эмодзи, Unicode ≤ 14)."""
-    ranges = [(0x1F300, 0x1F320), (0x1F32D, 0x1F335), (0x1F337, 0x1F37C), (0x1F37E, 0x1F393),
-              (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4),
-              (0x1F3F8, 0x1F3FA), (0x1F400, 0x1F43E), (0x1F440, 0x1F440), (0x1F442, 0x1F4FC),
-              (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A),
-              (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5),
-              (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D7), (0x1F6DD, 0x1F6DF),
-              (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB), (0x1F90C, 0x1F93A),
-              (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA74), (0x1FA78, 0x1FA7C),
-              (0x1FA80, 0x1FA86), (0x1FA90, 0x1FAAC), (0x1FAB0, 0x1FABA), (0x1FAC0, 0x1FAC5),
-              (0x1FAD0, 0x1FAD9), (0x1FAE0, 0x1FAE7), (0x1FAF0, 0x1FAF6)]
-    out = []
-    for a, b in ranges:
-        for cp in range(a, b + 1):
-            ch = chr(cp)
-            if unicodedata.name(ch, None):
-                out.append(ch)
-    out += list("⌚⌛⏰⏳☔☕♈♉♊♋♌♍♎♏♐♑♒♓♿⚓⚡⚪⚫⚽⚾⛄⛅⛎⛔⛪⛲⛳⛵⛺⛽✅✊✋✨❌❎❓❔❕❗➕➖➗➰➿⬛⬜⭐⭕")
-    return out
-
-
-CHAT_EMOJIS = _build_chat_emojis()
 
 # ====================== ПРЕМИУМ-ЭМОДЗИ ======================
 _E = [
@@ -203,7 +173,7 @@ CREATE TABLE IF NOT EXISTS fsm(k TEXT PRIMARY KEY, state TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS tracked(chat_id INTEGER, msg_id INTEGER, ts INTEGER, kind TEXT, PRIMARY KEY(chat_id, msg_id));
 CREATE TABLE IF NOT EXISTS letters(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, ts INTEGER);
-CREATE TABLE IF NOT EXISTS anons(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, post_id INTEGER, ts INTEGER);
+CREATE TABLE IF NOT EXISTS anons(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, post_id INTEGER, ts INTEGER, text TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS seen_posts(viewer INTEGER, post_id INTEGER, ts INTEGER, PRIMARY KEY(viewer, post_id));
 CREATE TABLE IF NOT EXISTS referrals(
  id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invited INTEGER UNIQUE, ts INTEGER,
@@ -231,14 +201,7 @@ for _t, _c, _d in (("dialogs", "a_cnt", "INTEGER DEFAULT 0"), ("dialogs", "b_cnt
                    ("users", "captcha_ok", "INTEGER DEFAULT 0"),
                    ("users", "captcha_deadline", "INTEGER DEFAULT 0"),
                    ("users", "captcha_attempts", "INTEGER DEFAULT 0"),
-                   ("posts", "media", "TEXT DEFAULT ''"),
-                   # темы-чаты: id темы у каждого из двоих (0 = тем нет, чат в основной ленте), название, ожидание ответа
-                   ("dialogs", "a_topic", "INTEGER DEFAULT 0"), ("dialogs", "b_topic", "INTEGER DEFAULT 0"),
-                   ("dialogs", "name", "TEXT DEFAULT ''"),
-                   ("dialogs", "pend_from", "INTEGER DEFAULT 0"), ("dialogs", "pend_since", "INTEGER DEFAULT 0"),
-                   # текст анонимного сообщения (чистится через 3 дня) и снимок текста, на который подана жалоба
-                   ("anons", "text", "TEXT DEFAULT ''"),
-                   ("reports", "snap", "TEXT DEFAULT ''")):
+                   ("posts", "media", "TEXT DEFAULT ''"), ("dialogs", "forum_topic_id", "INTEGER DEFAULT 0"), ("anons", "text", "TEXT DEFAULT ''")):
     _ensure_col(_t, _c, _d)
 if not _had_captcha_col:   # база от старой версии: прежние пользователи не проходят капчу заново
     db.execute("UPDATE users SET captcha_ok=1")
@@ -502,15 +465,9 @@ async def _later(chat, mid, sec):
 def del_later(chat, mid, sec): asyncio.create_task(_later(chat, mid, sec))
 
 
-async def send_msg(chat, text, reply_markup=None, thread=None):
-    """send_message с необязательной темой (thread). Без thread сообщение уходит в General."""
-    kw = {"message_thread_id": thread} if thread else {}
-    return await bot.send_message(chat, text, reply_markup=reply_markup, **kw)
-
-
-async def tmp(chat, text, sec=4, thread=None):
+async def tmp(chat, text, sec=4):
     try:
-        m = await send_msg(chat, P(text), None, thread)
+        m = await bot.send_message(chat, P(text))
         del_later(chat, m.message_id, sec)
     except TelegramAPIError:
         pass
@@ -628,8 +585,12 @@ async def cap_click(cb: CallbackQuery, state: FSMContext):
         text, kb = v_main(tg)
         sent = await send_menu(tg, text, kb)
         track(tg, sent.message_id, "main")
-        await bot.send_message(tg, P("🔍 Чтобы найти пост, нажмите кнопку внизу."),
-                               reply_markup=search_reply_kb())
+        d = active_dialog(tg)
+        if d:
+            await bot.send_message(tg, P(QUICK_TXT), reply_markup=quick_reply_kb())
+        else:
+            await bot.send_message(tg, P("🔍 Чтобы найти пост, нажмите кнопку внизу."),
+                                   reply_markup=search_reply_kb())
         setu(tg, kb_on=1)
     else:
         attempts = u["captcha_attempts"] + 1
@@ -646,12 +607,12 @@ async def cap_click(cb: CallbackQuery, state: FSMContext):
 # ====================== ВИДЫ МЕНЮ ======================
 MAIN_TXT = """Приветствую вас в AnonBit!
 
-Пишешь пост — его видят другие анонимы. Если кому-то интересно, он подключается, и вы начинаете приватный диалог один на один. Каждый чат живёт в своей теме.
+Пишешь пост — его видят другие анонимы. Если кому-то интересно, он подключается, и вы начинаете приватный диалог один на один.
 
 💬 <b>Как написать пост</b>
 
-1. Пиши посты в основной теме (General), а не в теме чата.
-2. Отправь текст боту (до 400 символов) — он опубликует его для других после нажатия кнопки.
+1. Убедись, что ты не в диалоге.
+2. Отправь текст боту — он опубликует его для других после нажатия кнопки.
 
 💭 <b>О чём писать</b>
 
@@ -719,8 +680,7 @@ def v_admin():
 
 def v_profile(tg):
     u = get_user(tg)
-    t = T("👤 <b>Профиль</b>\n\n💎 Премиум: {pr}\n💬 Чатов: {n}/{lim}\n\nНарушения — {sq}",
-          pr=prem_line(u), n=chats_n(tg), lim=chat_limit(tg), sq=squares(u["warns"]))
+    t = T("👤 <b>Профиль</b>\n\n💎 Премиум: {pr}\n\nНарушения — {sq}", pr=prem_line(u), sq=squares(u["warns"]))
     return t, KB([BACK("m:main")])
 
 
@@ -744,9 +704,7 @@ def v_prem():
     t = P("💎 Получите премиум возможности в боте. Такие как:\n\n<blockquote>"
           "1️⃣ Поиск по двум постам сразу\n\n2️⃣ Пост держится 16 часов\n\n3️⃣ Эксклюзивный значок в посте\n\n"
           "4️⃣ Публикация медиа, музыки, голосовых и прочее. Кроме файлов, опросов, геопозиций и прочего.\n\n"
-          "5️⃣ Возможность отключить вашу статистику под вашим постом\n\n"
-          f"6️⃣ До {MAX_CHATS_PREM} чатов одновременно (без премиума — {MAX_CHATS})\n\n"
-          f"7️⃣ Чат живёт {CHAT_IDLE_PREM // 3600} часа без ответа собеседника (без премиума — {CHAT_IDLE // 3600})</blockquote>")
+          "5️⃣ Возможность отключить вашу статистику под вашим постом</blockquote>")
     rows = [[B(f"Купить за {pr} TgStars - {d // 30}мес", f"buy:{d}", BL, "gem")] for d, pr in PREM_PRICES.items()]
     return t, KB(rows + [BACK("m:main")])
 
@@ -823,8 +781,12 @@ async def _start(m: Message, state: FSMContext):
     text, kb = v_main(tg)
     sent = await send_menu(tg, text, kb)
     track(tg, sent.message_id, "main")
-    await bot.send_message(tg, P("🔍 Чтобы найти пост, нажмите кнопку внизу."),
-                           reply_markup=search_reply_kb())
+    d = active_dialog(tg)
+    if d:
+        await bot.send_message(tg, P(QUICK_TXT), reply_markup=quick_reply_kb())
+    else:
+        await bot.send_message(tg, P("🔍 Чтобы найти пост, нажмите кнопку внизу."),
+                               reply_markup=search_reply_kb())
     setu(tg, kb_on=1)
 
 
@@ -834,3 +796,2139 @@ async def cmd_cancel(m: Message, state: FSMContext):
     await m.answer("Отменено.")
 
 
+# ====================== КОМАНДЫ СТАФФА ======================
+HELP_MOD = """<b>Команды модераторов</b>
+(вместо USER_ID — Telegram ID, @юзернейм или ID из профиля)
+
+/help — все команды
+/report_list — открытые жалобы
+/warn USER_ID причина — предупреждение
+/unwarn USER_ID — снять предупреждение
+/strike USER_ID причина — страйк (предупреждение + удаление поста + мут 24ч)
+/unstrike USER_ID — снять страйк
+/ban USER_ID причина — бан
+/unban USER_ID — разбан
+/mute USER_ID время [причина] — заглушить (30m / 2h / 1d)
+/unmute USER_ID — снять мут
+/delpost USER_ID [причина] — удалить пост
+/user_info USER_ID — информация о пользователе
+/m USER_ID текст — сообщение человеку
+/m текст — сообщение всем (с предпросмотром и отменой)"""
+HELP_ADM = """
+<b>Команды админов</b>
+/promo_create КОД prem1m|prem2m|prem3m|premNever [кол-во] — создать промокод
+/promo_list — список промокодов
+/promo_delete КОД — удалить промокод
+/premium_give USER_ID prem1m|prem2m|prem3m|premNever — выдать премиум
+/premium_take USER_ID — снять премиум
+/stats_bot — статистика бота
+/stats_user USER_ID — статистика пользователя
+/resetwarns [текст] — сбросить всем предупреждения (праздники)
+/clearMediaBd — очистить все посты (медиа)
+/clearDataBd — очистить данные о подписках и нарушениях
+/getBd — бэкап: zip-папка (медиа активных постов + posts.txt с остатком времени + db.txt) и вся база .txt
+/importBd — импорт .txt или .zip (текущая база сохраняется и присылается вам до импорта)
+/importDir ПУТЬ — импорт из папки на сервере (внутри db.txt и папка media)
+/getModer USER_ID — выдать модерку
+/unModer USER_ID — забрать модерку
+/giw — мастер создания розыгрыша (кнопками и текстом)
+/giw название | рефералов | текст в окне — создать розыгрыш одной командой
+/giwes — управление розыгрышами (лидеры, призы, завершение)
+Все эти действия есть и в «Админ-панели» в главном меню."""
+
+NOUSER = "❌ Пользователь не найден. Если он ещё не запускал бота — используйте числовой Telegram ID."
+
+
+def parse_target(command: CommandObject):
+    a = (command.args or "").split(maxsplit=1)
+    if not a:
+        return None, ""
+    return resolve(a[0]), (a[1] if len(a) > 1 else "")
+
+
+@r.message(Command("help"), Staff())
+async def c_help(m: Message):
+    await m.answer(HELP_MOD + (HELP_ADM if is_admin(m.from_user.id) else ""))
+
+
+@r.message(Command("warn"), Staff())
+async def c_warn(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("w", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("strike"), Staff())
+async def c_strike(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("s", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("ban"), Staff())
+async def c_ban(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("b", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("delpost"), Staff())
+async def c_delpost(m: Message, command: CommandObject):
+    t, reason = parse_target(command)
+    await m.answer(await perform("dp", t["tg_id"], reason) if t else NOUSER)
+
+
+@r.message(Command("unwarn"), Staff())
+async def c_unwarn(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], warns=max(0, t["warns"] - 1))
+    await m.answer(f"✅ Предупреждение снято. Нарушения: {max(0, t['warns'] - 1)}/{MAX_WARNS}")
+
+
+@r.message(Command("unstrike"), Staff())
+async def c_unstrike(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    if t["strikes"] > 0:
+        setu(t["tg_id"], strikes=t["strikes"] - 1, warns=max(0, t["warns"] - 1))
+    await m.answer("✅ Страйк снят.")
+
+
+@r.message(Command("unban"), Staff())
+async def c_unban(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], banned=0, ban_reason="", warns=min(t["warns"], MAX_WARNS - 1))
+    await notify(t["tg_id"], P("✅ Вы разблокированы. Соблюдайте правила."))
+    await m.answer("✅ Разбанен.")
+
+
+@r.message(Command("mute"), Staff())
+async def c_mute(m: Message, command: CommandObject):
+    t, rest = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    dur_s, _, reason = rest.partition(" ")
+    dur = parse_dur(dur_s)
+    if not dur:
+        return await m.answer("Использование: /mute USER_ID время (30m / 2h / 1d) [причина]")
+    until = now() + dur
+    setu(t["tg_id"], muted_until=until)
+    await notify(t["tg_id"], T("🔇 Вы заглушены до {d}.\n{r_h}", d=fdt(until),
+                               r_h=f"<blockquote>{esc(reason)}</blockquote>" if reason else ""))
+    await m.answer(f"✅ Мут до {fdt(until)}")
+
+
+@r.message(Command("unmute"), Staff())
+async def c_unmute(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], muted_until=0)
+    await m.answer("✅ Мут снят.")
+
+
+@r.message(Command("user_info"), Staff())
+async def c_uinfo(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    await m.answer(user_card(t) if t else NOUSER)
+
+
+@r.message(Command("stats_user"), Admin())
+async def c_suser(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    await m.answer(user_card(t) if t else NOUSER)
+
+
+def stats_text():
+    t = now()
+    c = lambda sql, *a: q1(sql, *a)[0]
+    return T(
+        "📊 <b>Статистика бота</b>\n\nПользователей — {u}\nПремиум активен — {p}\nВ бане — {b}\nМодераторов — {mo}\n"
+        "Активных постов — {po}\nДиалогов сейчас — {da}\nДиалогов всего — {dt}\nОткрытых жалоб — {rp}\nОткрытых запросов — {sq}",
+        u=c("SELECT COUNT(*) FROM users"), p=c("SELECT COUNT(*) FROM users WHERE premium_until>?", t),
+        b=c("SELECT COUNT(*) FROM users WHERE banned=1"), mo=c("SELECT COUNT(*) FROM users WHERE role='mod'"),
+        po=c("SELECT COUNT(*) FROM posts WHERE expires>?", t), da=c("SELECT COUNT(*) FROM dialogs WHERE ended=0"),
+        dt=c("SELECT COUNT(*) FROM dialogs"), rp=c("SELECT COUNT(*) FROM reports WHERE status='open'"),
+        sq=c("SELECT COUNT(*) FROM support WHERE status='open'"))
+
+
+@r.message(Command("stats_bot"), Admin())
+async def c_sbot(m: Message):
+    await m.answer(stats_text())
+
+
+@r.message(Command("getModer"), Admin())
+async def c_getmod(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], role="mod")
+    await notify(t["tg_id"], P("👑 Вам выдана роль модератора. Команды — /help"))
+    await m.answer("✅ Модерка выдана.")
+
+
+@r.message(Command("unModer"), Admin())
+async def c_unmod(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], role="")
+    await m.answer("✅ Модерка снята.")
+
+
+# ----- промокоды -----
+PROMO_KINDS = {"prem1m": "prem1m", "prem2m": "prem2m", "prem3m": "prem3m", "premnever": "premNever"}
+
+
+@r.message(Command("promo_create"), Admin())
+async def c_pcreate(m: Message, command: CommandObject):
+    a = (command.args or "").split()
+    if len(a) < 2 or a[1].lower() not in PROMO_KINDS:
+        return await m.answer("Использование: /promo_create КОД prem1m|prem2m|prem3m|premNever [кол-во использований]")
+    uses = int(a[2]) if len(a) > 2 and a[2].isdigit() else 1
+    ex("INSERT OR REPLACE INTO promos VALUES(?,?,?,?,?)", a[0].lower(), a[0], PROMO_KINDS[a[1].lower()], uses, now())
+    await m.answer(f"✅ Промокод <code>{esc(a[0])}</code> — {PROMO_KINDS[a[1].lower()]}, использований: {uses}")
+
+
+@r.message(Command("promo_list"), Admin())
+async def c_plist(m: Message):
+    rows = q("SELECT * FROM promos")
+    await m.answer("🚀 <b>Промокоды</b>\n\n" + ("\n".join(
+        f"<code>{esc(p['shown'])}</code> — {p['kind']} — осталось {p['uses_left']}" for p in rows) or "Пусто."))
+
+
+@r.message(Command("promo_delete"), Admin())
+async def c_pdel(m: Message, command: CommandObject):
+    code = (command.args or "").strip().lower()
+    n = ex("DELETE FROM promos WHERE code=?", code).rowcount
+    await m.answer("✅ Удалён." if n else "❌ Не найден.")
+
+
+def apply_promo_kind(tg, kind):
+    if kind == "premNever":
+        add_premium(tg, forever=True)
+    else:
+        add_premium(tg, days=30 * int(kind[4]))
+
+
+@r.message(Command("premium_give"), Admin())
+async def c_pgive(m: Message, command: CommandObject):
+    t, kind = parse_target(command)
+    if not t or kind.strip().lower() not in PROMO_KINDS:
+        return await m.answer("Использование: /premium_give USER_ID prem1m|prem2m|prem3m|premNever")
+    apply_promo_kind(t["tg_id"], PROMO_KINDS[kind.strip().lower()])
+    await notify(t["tg_id"], P("💎 Вам выдан премиум!"))
+    await m.answer("✅ Премиум выдан.")
+
+
+@r.message(Command("premium_take"), Admin())
+async def c_ptake(m: Message, command: CommandObject):
+    t, _ = parse_target(command)
+    if not t:
+        return await m.answer(NOUSER)
+    setu(t["tg_id"], premium_until=0)
+    await m.answer("✅ Премиум снят.")
+
+
+@r.message(Command("resetwarns"), Admin())
+async def c_resetwarns(m: Message, command: CommandObject):
+    ex("UPDATE users SET warns=0 WHERE banned=0")
+    txt = (command.args or "").strip() or "Все предупреждения сброшены. Соблюдайте правила!"
+    n = 0
+    for u in q("SELECT tg_id FROM users WHERE banned=0 AND blocked=0"):
+        if await notify(u["tg_id"], T("🎉 {t}", t=txt)):
+            n += 1
+        await asyncio.sleep(0.05)
+    await m.answer(f"✅ Предупреждения сброшены. Уведомлено: {n}")
+
+
+@r.message(Command("clearMediaBd"), Admin())
+async def c_clmedia(m: Message):
+    await m.answer("⚠️ Удалить ВСЕ посты (медиа и текст) из базы?", reply_markup=KB([[B("Да", "cf:media", G, "ok"), B("Нет", "cf:x", R, "cross")]]))
+
+
+@r.message(Command("clearDataBd"), Admin())
+async def c_cldata(m: Message):
+    await m.answer("⚠️ Очистить данные о подписках, нарушениях, банах и жалобах?", reply_markup=KB([[B("Да", "cf:data", G, "ok"), B("Нет", "cf:x", R, "cross")]]))
+
+
+@r.callback_query(F.data.startswith("cf:"), Admin())
+async def cf(cb: CallbackQuery):
+    act = cb.data[3:]
+    if act == "media":
+        n = ex("DELETE FROM posts").rowcount
+        sweep_media(force=True)
+        await cb.message.edit_text(f"✅ Посты удалены: {n}")
+    elif act == "data":
+        ex("UPDATE users SET premium_until=0, warns=0, strikes=0, banned=0, ban_reason='', muted_until=0")
+        ex("DELETE FROM reports")
+        await cb.message.edit_text("✅ Данные о подписках и нарушениях очищены.")
+    else:
+        await cb.message.edit_text("Отменено.")
+    await cb.answer()
+
+
+# ----- БЭКАП / ИМПОРТ -----
+IMPORT_TABLES = ("users", "posts", "dialogs", "ratings", "reports", "support",
+                 "promos", "promo_uses", "letters", "anons",
+                 "referrals", "giveaways", "giveaway_users", "giveaway_prizes")
+
+
+def dump_db_text():
+    out = [f"AnonBit DB dump {fdt(now())}"]
+    for t in IMPORT_TABLES:
+        out.append(f"\n=== {t} ===")
+        for row in q(f"SELECT * FROM {t}"):
+            out.append(json.dumps(dict(row), ensure_ascii=False, default=str))
+    return "\n".join(out)
+
+
+def media_path(name): return os.path.join(MEDIA_DIR, name)
+
+
+async def store_media(pid, ct, fid):
+    """Скачивает медиа поста в backup/media. Возвращает путь или ''."""
+    if ct == "text" or not fid:
+        return ""
+    name = f"post_{pid}{MEDIA_EXT.get(ct, '.bin')}"
+    path = media_path(name)
+    try:
+        await bot.download(fid, destination=path)
+    except Exception:
+        log.exception("Не удалось скачать медиа поста #%s", pid)
+        return ""
+    ex("UPDATE posts SET media=? WHERE id=?", name, pid)
+    return path
+
+
+async def ensure_media(p):
+    """Имя файла медиа поста; если файла нет на диске — докачивает по file_id."""
+    if p["ctype"] == "text" or not p["file_id"]:
+        return ""
+    name = p["media"]
+    if name and os.path.isfile(media_path(name)):
+        return name
+    path = await store_media(p["id"], p["ctype"], p["file_id"])
+    return os.path.basename(path) if path else ""
+
+
+def sweep_media(force=False):
+    """Удаляет файлы медиа, на которые больше не ссылается живой пост (срок истёк / пост удалён)."""
+    live = {r["media"] for r in q("SELECT media FROM posts WHERE media!='' AND expires>?", now())}
+    t = time.time()
+    for name in os.listdir(MEDIA_DIR):
+        fp = media_path(name)
+        if name in live or not os.path.isfile(fp):
+            continue
+        if not force and t - os.path.getmtime(fp) < 120:   # свежие файлы не трогаем (идёт сохранение)
+            continue
+        try:
+            os.remove(fp)
+        except OSError:
+            pass
+
+
+async def send_backup(chat):
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    root = os.path.join(BACKUP_DIR, f"export_{ts}")
+    mdir = os.path.join(root, "media")
+    os.makedirs(mdir, exist_ok=True)
+    t = now()
+    rows = q("SELECT p.*, u.uid AS uid FROM posts p LEFT JOIN users u ON u.tg_id=p.user_id "
+             "WHERE p.expires>? ORDER BY p.id", t)
+    lines = [f"Активные посты на {fdt(t)} · всего: {len(rows)}", ""]
+    files = missing = 0
+    for p in rows:
+        name = await ensure_media(p)
+        if name:
+            shutil.copy2(media_path(name), os.path.join(mdir, name))
+            files += 1
+        elif p["ctype"] != "text":
+            missing += 1
+        lines.append(f"#{p['id']} · {p['uid'] or '?'} · {p['ctype']} · осталось {fleft(p['expires'] - t)} "
+                     f"(до {fdt(p['expires'])})")
+        lines.append(f"    текст: {p['text'] or '—'}")
+        lines.append(f"    файл: {name or '—'}")
+    with open(os.path.join(root, "posts.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    dump = dump_db_text()
+    with open(os.path.join(root, "db.txt"), "w", encoding="utf-8") as f:
+        f.write(dump)
+    zpath = shutil.make_archive(root, "zip", os.path.dirname(root), os.path.basename(root))
+    caption = (f"📦 Бэкап: постов {len(rows)}, медиа {files}"
+               + (f", не удалось докачать {missing}" if missing else "")
+               + "\nВнутри: media/ · posts.txt (остаток времени) · db.txt")
+    try:
+        await bot.send_document(chat, FSInputFile(zpath), caption=caption)
+        shutil.rmtree(root, ignore_errors=True)
+        os.remove(zpath)
+    except TelegramAPIError as e:
+        await bot.send_message(chat, P(f"⚠️ Архив не отправлен ({esc(str(e))}). Папка сохранена на сервере: {esc(root)}.zip"))
+    try:
+        await bot.send_document(chat, BufferedInputFile(dump.encode("utf-8"), filename="anon_db.txt"),
+                                caption="🗄 Вся база (.txt)")
+    except TelegramAPIError as e:
+        await bot.send_message(chat, P(f"⚠️ База не отправлена: {esc(str(e))}"))
+
+
+@r.message(Command("getBd"), Admin())
+async def c_getbd(m: Message):
+    await send_backup(m.chat.id)
+
+
+def _parse_dump_line(line: str):
+    line = line.strip()
+    if not line:
+        return None
+    if line.startswith("{"):
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            return None
+    data = {}
+    for part in line.split(" | "):
+        if "=" not in part:
+            continue
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k:
+            data[k] = None if v == "None" else v
+    return data or None
+
+
+def _do_import(content: str) -> dict:
+    sections, current = {}, None
+    for line in content.splitlines():
+        s = line.strip()
+        if s.startswith("=== ") and s.endswith(" ==="):
+            current = s[4:-4].strip()
+            sections[current] = []
+        elif current and s:
+            sections[current].append(s)
+    if not sections or "users" not in sections:
+        raise ValueError("Пустой или некорректный дамп (нет раздела 'users')")
+
+    counts = {}
+    db.execute("BEGIN")
+    try:
+        for t in IMPORT_TABLES:
+            if t not in sections:
+                continue
+            cols_exist = {x["name"] for x in db.execute(f"PRAGMA table_info({t})")}
+            ex(f"DELETE FROM {t}")
+            cnt = 0
+            for line in sections[t]:
+                row = _parse_dump_line(line)
+                if not row:
+                    continue
+                row = {k: v for k, v in row.items() if k in cols_exist}
+                if not row:
+                    continue
+                cols = list(row.keys())
+                ph = ", ".join("?" * len(cols))
+                try:
+                    ex(f"INSERT OR REPLACE INTO {t}({', '.join(cols)}) VALUES({ph})",
+                       *[row[c] for c in cols])
+                    cnt += 1
+                except sqlite3.Error as e:
+                    log.warning("import %s skip: %s | %s", t, e, line[:160])
+            counts[t] = cnt
+        # Все импортированные пользователи считаются прошедшими капчу
+        ex("UPDATE users SET captcha_ok=1")
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return counts
+
+
+def find_db(folder):
+    for root, _, files in os.walk(folder):
+        if "db.txt" in files:
+            return os.path.join(root, "db.txt")
+    return None
+
+
+def restore_media(src_dir):
+    mdir = os.path.join(src_dir, "media")
+    if not os.path.isdir(mdir):
+        return 0
+    n = 0
+    for name in os.listdir(mdir):
+        shutil.copy2(os.path.join(mdir, name), media_path(name))
+        n += 1
+    return n
+
+
+async def apply_import(chat, content, src_dir):
+    """Сохраняет текущую базу (в папку и в чат), затем импортирует новую и восстанавливает медиа."""
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    bpath = os.path.join(BACKUP_DIR, f"before_import_{ts}.txt")
+    with open(bpath, "w", encoding="utf-8") as f:
+        f.write(dump_db_text())
+    try:
+        await bot.send_document(chat, FSInputFile(bpath),
+                                caption="💾 Текущая база ДО импорта — сохраните, она также лежит в backup/")
+    except TelegramAPIError:
+        pass
+    counts = _do_import(content)
+    restored = restore_media(src_dir) if src_dir else 0
+    return counts, restored
+
+
+def import_prompt():
+    return P("📥 <b>Импорт базы</b>\n\nОтправьте:\n• <b>.txt</b> — файл базы (от /getBd)\n"
+             "• <b>.zip</b> — архив папки бэкапа (база + медиа)\n\n"
+             "Текущая база будет заменена, но перед этим она сохранится в папку backup/ и придёт вам файлом.\n"
+             "Для папки на сервере: /importDir ПУТЬ\n\n/cancel — отмена.")
+
+
+async def report_import(chat, counts, restored, folder):
+    summary = "\n".join(f"• {t}: {c}" for t, c in counts.items()) or "—"
+    await bot.send_message(chat, P(f"✅ Импорт завершён.\n\n<blockquote>{esc(summary)}</blockquote>\n"
+                                   f"Медиа восстановлено: {restored}\nИмпортированная папка сохранена: <code>{esc(folder)}</code>"))
+
+
+@r.message(Command("importBd"), Admin())
+async def c_importbd(m: Message, state: FSMContext):
+    await state.set_state(S.importbd)
+    await m.answer(import_prompt())
+
+
+@r.message(StateFilter(S.importbd), F.document, Admin())
+async def importbd_file(m: Message, state: FSMContext):
+    name = (m.document.file_name or "").lower()
+    if not name.endswith((".txt", ".zip")):
+        return await m.answer("❌ Нужен файл .txt или .zip (архив папки бэкапа)")
+    try:
+        f = await bot.get_file(m.document.file_id)
+        buf = await bot.download_file(f.file_path)
+        data = buf.read()
+    except Exception as e:
+        log.exception("importBd read")
+        return await m.answer(f"❌ Ошибка чтения файла: {esc(str(e))}")
+
+    ts = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    folder = os.path.join(IMPORT_DIR, f"import_{ts}")
+    os.makedirs(folder, exist_ok=True)
+    try:
+        if name.endswith(".zip"):
+            zp = os.path.join(folder, "upload.zip")
+            with open(zp, "wb") as fh:
+                fh.write(data)
+            zipfile.ZipFile(zp).extractall(folder)
+            os.remove(zp)
+        else:
+            with open(os.path.join(folder, "db.txt"), "wb") as fh:
+                fh.write(data)
+        db_path = find_db(folder)
+        if not db_path:
+            return await m.answer("❌ В архиве/файле не найден db.txt")
+        with open(db_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        counts, restored = await apply_import(m.chat.id, content, os.path.dirname(db_path))
+    except Exception as e:
+        log.exception("importBd apply")
+        return await m.answer(f"❌ Ошибка импорта: {esc(str(e))}")
+    await state.clear()
+    await report_import(m.chat.id, counts, restored, folder)
+
+
+@r.message(Command("importDir"), Admin())
+async def c_importdir(m: Message, command: CommandObject, state: FSMContext):
+    path = (command.args or "").strip()
+    if not path or not os.path.isdir(path):
+        return await m.answer("Использование: /importDir /полный/путь/к/папке (внутри db.txt и папка media)")
+    db_path = find_db(path)
+    if not db_path:
+        return await m.answer("❌ В папке не найден db.txt")
+    try:
+        with open(db_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        counts, restored = await apply_import(m.chat.id, content, os.path.dirname(db_path))
+    except Exception as e:
+        log.exception("importDir")
+        return await m.answer(f"❌ Ошибка импорта: {esc(str(e))}")
+    await state.clear()
+    await report_import(m.chat.id, counts, restored, path)
+
+
+# ----- /m: рассылка и личное сообщение (с отменой) -----
+@r.message(Command("m"), Staff())
+async def c_m(m: Message, command: CommandObject):
+    args = (command.args or "").strip()
+    if not args:
+        return await m.answer("Использование: /m USER_ID текст — человеку, /m текст — всем")
+    first, _, rest = args.partition(" ")
+    target = resolve(first) if rest else None
+    if target:
+        text, ids, label = rest, [target["tg_id"]], f"{target['uid']} ({target['tg_id']})"
+    else:
+        text, ids, label = args, None, "ВСЕМ пользователям"
+    tok = secrets.token_hex(4)
+    MASS[tok] = {"text": text, "ids": ids, "sent": []}
+    await m.answer(T("📣 <b>Предпросмотр</b>\nПолучатели: {l}\n\n{t}", l=label, t=text),
+                   reply_markup=KB([[B("Отправить", f"mc:ok:{tok}", G, "ok"), B("Отмена", f"mc:x:{tok}", R, "cross")]]))
+
+
+@r.callback_query(F.data.startswith("mc:"), Staff())
+async def mc(cb: CallbackQuery):
+    _, act, tok = cb.data.split(":")
+    d = MASS.get(tok)
+    if not d:
+        return await cb.answer("Устарело", show_alert=True)
+    if act == "x":
+        MASS.pop(tok, None)
+        await cb.message.edit_text("Отменено.")
+    elif act == "ok" and not d["sent"]:
+        await cb.message.edit_text("⏳ Отправка…")
+        ids = d["ids"] or [u["tg_id"] for u in q("SELECT tg_id FROM users WHERE blocked=0 AND banned=0")]
+        for tg in ids:
+            try:
+                mm = await bot.send_message(tg, T("📣 <b>Сообщение от администрации</b>\n\n{t}", t=d["text"]))
+                d["sent"].append((tg, mm.message_id))
+            except TelegramAPIError:
+                pass
+            await asyncio.sleep(0.05)
+        await cb.message.edit_text(f"✅ Отправлено: {len(d['sent'])}",
+                                   reply_markup=KB([[B("Отозвать", f"mc:undo:{tok}", R, "cross")]]))
+    elif act == "undo":
+        for tg, mid in d["sent"]:
+            await del_msg(tg, mid)
+            await asyncio.sleep(0.03)
+        MASS.pop(tok, None)
+        await cb.message.edit_text("↩️ Рассылка отозвана.")
+    await cb.answer()
+
+
+# ====================== РОЗЫГРЫШИ ======================
+def _u16_idx(s, off):
+    """Смещение из UTF-16 (как в entities Telegram) -> индекс в Python-строке."""
+    return len(s.encode("utf-16-le")[:off * 2].decode("utf-16-le", errors="ignore"))
+
+
+GIW_USAGE = ("🎁 <b>Создание розыгрыша одной командой</b>\n\n"
+             "<code>/giw название | рефералов | текст в окне</code>\n\n"
+             "• <b>название</b> — текст на кнопке (можно с премиум-эмодзи в начале)\n"
+             "• <b>рефералов</b> — сколько нужно пригласить, чтобы участвовать. Пусто — без рефералов (победитель случайный)\n"
+             "• <b>текст в окне</b> — всплывающее окно после нажатия (до 200 символов), можно пусто\n\n"
+             "Примеры:\n<code>/giw Участвовать | 5 | Приглашай друзей, лидеры получат премиум!</code>\n"
+             "<code>/giw Розыгрыш премиума | | Вы участвуете, удачи!</code>\n\n"
+             "Без аргументов — <code>/giw</code> откроет пошаговый мастер с кнопками.")
+
+
+def create_giveaway(title, need, modal, by, icon=""):
+    return ex("INSERT INTO giveaways(title, icon, need, modal, created, created_by) VALUES(?,?,?,?,?,?)",
+              title[:50], icon or "", need, (modal or "")[:200], now(), by).lastrowid
+
+
+async def gw_wizard_start(chat, state: FSMContext):
+    await state.clear()
+    await state.set_state(S.gw_title)
+    await bot.send_message(chat, P("🎁 <b>Новый розыгрыш</b>\n\nШаг 1 из 3 — название кнопки (до 50 символов). Можно с премиум-эмодзи.\n\n/cancel — отмена"),
+                           reply_markup=KB([[B("Отмена", "gwn:x", R, "cross")]]))
+
+
+async def gw_ask_modal(chat, state: FSMContext):
+    await state.set_state(S.gw_modal)
+    await bot.send_message(chat, P("Шаг 3 из 3 — текст всплывающего окна после нажатия (до 200 символов)."),
+                           reply_markup=KB([[B("Без текста", "gwn:skip", BL)], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+async def gw_confirm(chat, state: FSMContext):
+    d = await state.get_data()
+    await state.set_state(S.gw_confirm)
+    need = d.get("need", 0)
+    txt = (f"🎁 <b>Проверьте розыгрыш</b>\n\nКнопка: <b>{esc(d.get('title', ''))}</b>\n"
+           f"Условие: {'пригласить ' + str(need) if need else 'без рефералов (случайный победитель)'}\n"
+           f"Окно: {esc(d.get('modal') or '—')}")
+    await bot.send_message(chat, P(txt), reply_markup=KB([[B("Создать", "gwn:ok", G, "ok")], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+@r.message(Command("giw"), Admin())
+async def c_giw(m: Message, state: FSMContext):
+    raw = m.text or ""
+    icon = ""
+    for e in (m.entities or []):                 # премиум-эмодзи в названии -> иконка кнопки
+        if e.type == "custom_emoji":
+            a, b = _u16_idx(raw, e.offset), _u16_idx(raw, e.offset + e.length)
+            if "|" not in raw[:a]:
+                icon = e.custom_emoji_id
+                raw = raw[:a] + raw[b:]
+            break
+    body = re.sub(r"^/giw(?:@\w+)?\s*", "", raw, count=1)
+    if not body.strip():                          # /giw без аргументов -> мастер
+        return await gw_wizard_start(m.chat.id, state)
+    parts = body.split("|", 2)
+    title = parts[0].strip()
+    need_s = parts[1].strip() if len(parts) > 1 else ""
+    modal = parts[2].strip() if len(parts) > 2 else ""
+    if not icon:                                 # запасной вариант: id эмодзи цифрами в начале
+        mm = re.match(r"^(\d{10,})\s+(.+)$", title, re.S)
+        if mm:
+            icon, title = mm.group(1), mm.group(2).strip()
+    if not title or (need_s and not need_s.isdigit()):
+        return await m.answer(GIW_USAGE)
+    title = title[:50]
+    need = int(need_s) if need_s else 0
+    note = ""
+    if len(modal) > 200:
+        modal, note = modal[:200], "\n⚠️ Текст окна обрезан до 200 символов (лимит Telegram)."
+    gid = create_giveaway(title, need, modal, m.from_user.id, icon)
+    await m.answer(f"✅ Розыгрыш #{gid} создан: <b>{esc(title)}</b>\n"
+                   f"Условие: {'пригласить ' + str(need) if need else 'без рефералов (победитель случайный)'}\n"
+                   f"Кнопка уже в главном меню. Управление — /giwes{note}")
+
+
+# ----- мастер создания (кнопки + текст) -----
+@r.message(StateFilter(S.gw_title), F.text, Admin())
+async def gw_title_in(m: Message, state: FSMContext):
+    title = m.text.strip()[:50]
+    if not title or title.startswith("/"):
+        return await m.answer("⚠️ Введите название текстом.")
+    await state.update_data(title=title)
+    await state.set_state(S.gw_need)
+    await m.answer(P("Шаг 2 из 3 — сколько рефералов нужно пригласить для участия? Введите число.\n"
+                     "Или «Без рефералов» (победитель будет выбран случайно)."),
+                   reply_markup=KB([[B("Без рефералов", "gwn:need0", BL, "user")], [B("Отмена", "gwn:x", R, "cross")]]))
+
+
+@r.message(StateFilter(S.gw_need), F.text, Admin())
+async def gw_need_in(m: Message, state: FSMContext):
+    s = m.text.strip()
+    if not s.isdigit() or int(s) > 1000:
+        return await m.answer("⚠️ Введите число (например 5) или нажмите «Без рефералов».")
+    await state.update_data(need=int(s))
+    await gw_ask_modal(m.chat.id, state)
+
+
+@r.callback_query(F.data == "gwn:need0", Admin())
+async def gw_need0(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_need.state:
+        return await cb.answer("Устарело", show_alert=True)
+    await state.update_data(need=0)
+    await gw_ask_modal(cb.message.chat.id, state)
+    await cb.answer()
+
+
+@r.message(StateFilter(S.gw_modal), F.text, Admin())
+async def gw_modal_in(m: Message, state: FSMContext):
+    text = m.text.strip()
+    if text.startswith("/"):
+        return
+    await state.update_data(modal=text[:200])
+    await gw_confirm(m.chat.id, state)
+
+
+@r.callback_query(F.data == "gwn:skip", Admin())
+async def gw_skip(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_modal.state:
+        return await cb.answer("Устарело", show_alert=True)
+    await state.update_data(modal="")
+    await gw_confirm(cb.message.chat.id, state)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "gwn:ok", Admin())
+async def gw_ok(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != S.gw_confirm.state:
+        return await cb.answer("Устарело", show_alert=True)
+    d = await state.get_data()
+    await state.clear()
+    gid = create_giveaway(d["title"], d.get("need", 0), d.get("modal", ""), cb.from_user.id)
+    await safe_edit(cb.message.chat.id, cb.message.message_id,
+                    P(f"✅ Розыгрыш #{gid} создан. Он появился в главном меню."), KB([BACK("m:adm")]))
+    await cb.answer()
+
+
+@r.callback_query(F.data == "gwn:x", Admin())
+async def gw_x(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(cb.message.chat.id, cb.message.message_id, "Отменено.", KB([BACK("m:adm")]))
+    await cb.answer()
+
+
+def gw_get(gid): return q1("SELECT * FROM giveaways WHERE id=?", gid)
+def gw_parts(gid): return q1("SELECT COUNT(*) FROM giveaway_users WHERE gid=?", gid)[0]
+
+
+def gw_until(g): return g["ended_at"] if g["status"] == "ended" else 0
+
+
+def gw_leaders(g, limit=10):
+    """Лидеры = участники по числу рефералов, засчитанных за время розыгрыша."""
+    until = gw_until(g)
+    return q("""SELECT gu.user_id AS uid, COUNT(r.id) AS c FROM giveaway_users gu
+                LEFT JOIN referrals r ON r.inviter=gu.user_id AND r.counted=1 AND r.counted_ts>=?
+                     AND (?=0 OR r.counted_ts<=?)
+                WHERE gu.gid=? GROUP BY gu.user_id HAVING c>0
+                ORDER BY c DESC, MIN(gu.ts) ASC LIMIT ?""", g["created"], until, until, g["id"], limit)
+
+
+def gw_prizes(gid):
+    return {x["user_id"]: x["d"] for x in q("SELECT user_id, SUM(days) AS d FROM giveaway_prizes WHERE gid=? GROUP BY user_id", gid)}
+
+
+def plabel(days): return PRIZE_LBL.get(days, f"{days} дн.")
+
+
+def gw_list_view():
+    rows = q("SELECT * FROM giveaways ORDER BY (status='active') DESC, id DESC LIMIT 30")
+    kb = []
+    if rows:
+        kb += [[B(f"{'🟢' if g['status'] == 'active' else '🏁'} #{g['id']} {g['title'][:24]} · {gw_parts(g['id'])}",
+                  f"gv:o:{g['id']}", BL)] for g in rows]
+        t = "🎁 <b>Розыгрыши</b>\n\nВыберите розыгрыш для управления."
+    else:
+        t = "🎁 <b>Розыгрышей пока нет</b>\n\nСоздайте первый кнопкой ниже."
+    kb.append([B("➕ Новый розыгрыш", "ad:gw_new", G, "gem")])
+    kb.append(BACK("m:adm"))
+    return P(t), KB(kb)
+
+
+def gw_card(g):
+    n = gw_parts(g["id"])
+    prizes = gw_prizes(g["id"])
+    lead = gw_leaders(g) if g["need"] else []
+    L = [f"🎁 <b>Розыгрыш #{g['id']}</b> — {esc(g['title'])}",
+         f"Статус: {'🟢 активен' if g['status'] == 'active' else '🏁 завершён (' + fdt(g['ended_at']) + ')'}",
+         f"Условие: {'пригласить ' + str(g['need']) + ' (за время розыгрыша)' if g['need'] else 'без рефералов — победитель случайный'}",
+         f"Участников: {n}", f"Создан: {fdt(g['created'])}"]
+    if g["modal"]:
+        L.append(f"Окно: <i>{esc(g['modal'])}</i>")
+    if g["need"]:
+        L.append("\n🏆 <b>Лидеры (топ-10)</b>")
+        if not lead:
+            L.append("Пока никого — рефералов ещё нет.")
+        medals = ["🥇", "🥈", "🥉"]
+        for i, x in enumerate(lead):
+            u = get_user(x["uid"])
+            name = f"{esc(u['uid'])} {esc(uname(u))}"
+            line = f"{medals[i]} <b>{name}</b> — {x['c']} реф." if i < 3 else f"{i + 1}. {name} — {x['c']} реф."
+            if x["uid"] in prizes:
+                line += f" · 🎁 {plabel(prizes[x['uid']])}"
+            L.append(line)
+    elif g["winner"]:
+        u = get_user(g["winner"])
+        line = f"\n🎲 <b>Победитель:</b> {esc(u['uid'])} {esc(uname(u))}" if u else ""
+        if g["winner"] in prizes:
+            line += f" · 🎁 {plabel(prizes[g['winner']])}"
+        L.append(line)
+    rows, btns = [], []
+    for i, x in enumerate(lead):
+        u = get_user(x["uid"])
+        tag = ["🥇", "🥈", "🥉"][i] if i < 3 else f"{i + 1}."
+        btns.append(B(f"{tag} {u['uid']} · {x['c']}", f"gv:l:{g['id']}:{x['uid']}", G if i < 3 else BL))
+    for i in range(0, len(btns), 2):
+        rows.append(btns[i:i + 2])
+    if not g["need"]:
+        rows.append([B("🎲 Случайный участник", f"gv:rnd:{g['id']}", G)])
+    rows.append([B("🔄 Обновить", f"gv:o:{g['id']}", BL),
+                 B("🏁 Завершить", f"gv:end:{g['id']}", R) if g["status"] == "active"
+                 else B("▶️ Возобновить", f"gv:reopen:{g['id']}", G)])
+    rows.append([B("🗑 Удалить", f"gv:del:{g['id']}", R)])
+    rows.append(BACK("gv:list:0"))
+    return "\n".join(L), KB(rows)
+
+
+def gw_prize_view(g, uid, rnd=False):
+    u = get_user(uid)
+    refs = ref_count(uid, g["created"], gw_until(g))
+    t = T("🏆 <b>Награда</b> — розыгрыш #{id} «{ti}»\n\nПользователь: {u} · {un} · <code>{tg}</code>\n"
+          "Рефералов за розыгрыш: {c}\n💎 Премиум: {p}\n\nВыберите срок премиума:",
+          id=g["id"], ti=g["title"], u=u["uid"], un=uname(u), tg=u["tg_id"], c=refs, p=prem_line(u))
+    opts = [B(lbl, f"gv:p:{g['id']}:{uid}:{d}", G) for d, lbl in PRIZE_OPTS]
+    rows = [opts[i:i + 3] for i in range(0, len(opts), 3)]
+    if rnd:
+        rows.append([B("🎲 Ещё раз", f"gv:rnd:{g['id']}", BL)])
+    rows.append(BACK(f"gv:o:{g['id']}"))
+    return t, KB(rows)
+
+
+@r.message(Command("giwes"), Admin())
+async def c_giwes(m: Message):
+    t, kb = gw_list_view()
+    await m.answer(t, reply_markup=kb)
+
+
+@r.callback_query(F.data.startswith("gv:"), Admin())
+async def gv(cb: CallbackQuery):
+    p = cb.data.split(":")
+    act = p[1]
+    if act == "list":
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer()
+    g = gw_get(int(p[2]))
+    if not g:
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer("Розыгрыш не найден", show_alert=True)
+    gid = g["id"]
+    if act == "o":
+        t, kb = gw_card(g)
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "end":
+        ex("UPDATE giveaways SET status='ended', ended_at=? WHERE id=?", now(), gid)
+        t, kb = gw_card(gw_get(gid))
+        await show(cb, t, kb)
+        return await cb.answer("🏁 Розыгрыш завершён, кнопка убрана из главного меню")
+    if act == "reopen":
+        ex("UPDATE giveaways SET status='active', ended_at=0 WHERE id=?", gid)
+        t, kb = gw_card(gw_get(gid))
+        await show(cb, t, kb)
+        return await cb.answer("▶️ Розыгрыш снова активен")
+    if act == "rnd":
+        rows = q("SELECT gu.user_id FROM giveaway_users gu JOIN users u ON u.tg_id=gu.user_id "
+                 "WHERE gu.gid=? AND u.banned=0", gid)
+        if not rows:
+            return await cb.answer("Нет участников", show_alert=True)
+        uid = random.choice(rows)["user_id"]
+        ex("UPDATE giveaways SET winner=? WHERE id=?", uid, gid)
+        t, kb = gw_prize_view(gw_get(gid), uid, rnd=True)
+        await show(cb, "🎲 <b>Случайный победитель выбран!</b>\n\n" + t, kb)
+        return await cb.answer()
+    if act == "l":
+        uid = int(p[3])
+        if not get_user(uid):
+            return await cb.answer("Пользователь не найден", show_alert=True)
+        t, kb = gw_prize_view(g, uid)
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "p":
+        uid, days = int(p[3]), int(p[4])
+        if days not in PRIZE_LBL or not get_user(uid):
+            return await cb.answer("Ошибка", show_alert=True)
+        add_premium(uid, days=days)
+        ex("INSERT INTO giveaway_prizes(gid, user_id, days, ts, by_id) VALUES(?,?,?,?,?)", gid, uid, days, now(), cb.from_user.id)
+        await notify(uid, T("🎁 <b>Поздравляем!</b>\n\nЗа розыгрыш «{t}» вам выдан премиум: {d}\n\n💎 Премиум: {pr}",
+                            t=g["title"], d=plabel(days), pr=prem_line(get_user(uid))))
+        t, kb = gw_card(g)
+        await show(cb, t, kb)
+        return await cb.answer(f"✅ Премиум на {plabel(days)} выдан", show_alert=False)
+    if act == "del":
+        await show(cb, f"🗑 Удалить розыгрыш #{gid} «{esc(g['title'])}»? Кнопка пропадёт, участники и призы будут удалены.",
+                   KB([[B("Да, удалить", f"gv:delok:{gid}", R, "ok"), B("Нет", f"gv:o:{gid}", G, "cross")]]))
+        return await cb.answer()
+    if act == "delok":
+        ex("DELETE FROM giveaway_users WHERE gid=?", gid)
+        ex("DELETE FROM giveaway_prizes WHERE gid=?", gid)
+        ex("DELETE FROM giveaways WHERE id=?", gid)
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer("🗑 Удалён")
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("ad:"), Admin())
+async def ad_cb(cb: CallbackQuery, state: FSMContext):
+    act = cb.data[3:]
+    chat = cb.message.chat.id
+    if act == "gw_new":
+        await gw_wizard_start(chat, state)
+        return await cb.answer()
+    if act == "gw_list":
+        t, kb = gw_list_view()
+        await show(cb, t, kb)
+        return await cb.answer()
+    if act == "backup":
+        await cb.answer("Готовлю бэкап…")
+        return await send_backup(chat)
+    if act == "import":
+        await state.clear()
+        await state.set_state(S.importbd)
+        await cb.message.answer(import_prompt())
+        return await cb.answer()
+    if act == "stats":
+        await cb.message.answer(stats_text())
+        return await cb.answer()
+    if act == "help":
+        await cb.message.answer(HELP_MOD + HELP_ADM)
+        return await cb.answer()
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("gw:"))
+async def gw_click(cb: CallbackQuery):
+    tg = cb.from_user.id
+    g = gw_get(int(cb.data[3:]))
+    if not g or g["status"] != "active":
+        t, kb = v_main(tg)
+        await show(cb, t, kb)
+        return await cb.answer("🏁 Розыгрыш завершён", show_alert=True)
+    mine = q1("SELECT 1 FROM giveaway_users WHERE gid=? AND user_id=?", g["id"], tg)
+    if mine:
+        msg = "✅ Вы уже участвуете в розыгрыше"
+    else:
+        refs = ref_count(tg, g["created"])
+        if refs < g["need"]:
+            msg = f"❌ Чтобы участвовать, нужно пригласить: {g['need']}\nВы пригласили за время розыгрыша: {refs}"
+        else:
+            ex("INSERT OR IGNORE INTO giveaway_users(gid, user_id, ts) VALUES(?,?,?)", g["id"], tg, now())
+            msg = "✅ Вы участвуете в розыгрыше!"
+            t, kb = v_main(tg)
+            await show(cb, t, kb)
+    if g["modal"]:
+        msg += "\n\n" + g["modal"]
+    await cb.answer(msg if len(msg) <= 200 else msg[:199] + "…", show_alert=True)
+
+
+# ====================== НАКАЗАНИЯ ======================
+async def apply_warn(tg, reason, strike=False):
+    t = get_user(tg)
+    w = min(MAX_WARNS, t["warns"] + 1)
+    setu(tg, warns=w)
+    if strike:
+        incu(tg, "strikes")
+        setu(tg, muted_until=now() + 86400)
+        ex("DELETE FROM posts WHERE user_id=?", tg)
+    await notify(tg, T("⚠️ <b>ВНИМАНИЕ, УВЕДОМЛЕНИЕ ПО НАРУШЕНИЮ</b>\n\n<blockquote>{r}</blockquote>\n\nНарушения — {sq}",
+                       r=reason, sq=squares(w)))
+    if w >= MAX_WARNS:
+        await do_ban(tg, "Исчерпаны все предупреждения")
+    return w
+
+
+async def do_ban(tg, reason):
+    if tg in ADMINS:
+        return
+    setu(tg, banned=1, ban_reason=reason, role="", muted_until=0)
+    d = active_dialog(tg)
+    if d:
+        await end_dialog(d["id"], 0)
+    ex("DELETE FROM posts WHERE user_id=?", tg)
+    await notify(tg, T("🚫 <b>Вы заблокированы навсегда.</b>\n\n<blockquote>{r}</blockquote>", r=reason))
+
+
+async def perform(act, tg, reason):
+    t = get_user(tg)
+    if not t:
+        return NOUSER
+    reason = (reason or "").strip() or "Нарушение правил"
+    if act in ("w", "s"):
+        w = await apply_warn(tg, reason, strike=(act == "s"))
+        return f"✅ {'Страйк' if act == 's' else 'Предупреждение'} выдан. Нарушения: {w}/{MAX_WARNS}"
+    if act == "b":
+        if tg in ADMINS:
+            return "⚠️ Администратора забанить нельзя."
+        await do_ban(tg, reason)
+        return "✅ Пользователь забанен."
+    if act == "dp":
+        n = ex("DELETE FROM posts WHERE user_id=?", tg).rowcount
+        if n:
+            await notify(tg, T("⚠️ Ваш пост удалён модератором.\n\n<blockquote>{r}</blockquote>", r=reason))
+        return "✅ Пост удалён." if n else "ℹ️ У пользователя нет активного поста."
+    return "?"
+
+
+# ====================== ПОСТЫ ======================
+def post_caption(p, owner):
+    s = ("💎 " if is_prem(owner) else "") + esc(p["text"] or "")
+    # скрыть оценки под постом можно только с премиумом; без премиума они показываются всегда
+    if owner["stats_on"] or not is_prem(owner):
+        s += f"\n\n👍🏻 — {owner['likes']:,} 👎🏻 — {owner['dislikes']:,}"
+    return P(s.strip() or "👤 Аноним")
+
+
+def chat_state(p):
+    if not p or p["expires"] <= now():
+        return "dead"
+    o = get_user(p["user_id"])
+    if not o or o["blocked"] or o["banned"]:
+        return "dead"
+    return "busy" if active_dialog(o["tg_id"]) else "free"
+
+
+def post_kb(p, viewer_tg):
+    st = chat_state(p)
+    rows = [[B("Начать чат", f"pc:{p['id']}", {"free": G, "busy": BL, "dead": R}[st], "chat")],
+            [B("Анонимное сообщение", f"pa:{p['id']}", BL, "think")],
+            [B("Пожаловаться", f"rp:p:{p['id']}", BL, "warn")]]
+    if is_staff(viewer_tg):
+        rows.append([B("Удалить пост", f"adel:{p['id']}", R, "cross")])
+    return KB(rows)
+
+
+DEAD_KB = KB([[B("Пост недоступен", "noop", R, "stop")]])
+
+
+async def send_content(chat, ct, fid, cap, kb):
+    if ct == "text":
+        return await bot.send_message(chat, cap, reply_markup=kb), []
+    fn = {"photo": bot.send_photo, "video": bot.send_video, "animation": bot.send_animation,
+          "audio": bot.send_audio, "voice": bot.send_voice}.get(ct)
+    if fn:
+        return await fn(chat, fid, caption=cap or None, reply_markup=kb), []
+    first = await (bot.send_sticker if ct == "sticker" else bot.send_video_note)(chat, fid)
+    msg = await bot.send_message(chat, cap or "👤", reply_markup=kb)
+    return msg, [first.message_id]
+
+
+async def send_post(chat, p, viewer_tg, with_kb=True):
+    owner = get_user(p["user_id"])
+    try:
+        msg, extra = await send_content(chat, p["ctype"], p["file_id"], post_caption(p, owner),
+                                        post_kb(p, viewer_tg) if with_kb else None)
+    except TelegramAPIError:
+        return None
+    if with_kb:
+        track(chat, msg.message_id, "post")
+    return msg
+
+
+def active_dialog(tg):
+    return q1("SELECT * FROM dialogs WHERE ended=0 AND (a=? OR b=?)", tg, tg)
+
+
+async def do_search(chat, tg):
+    u = get_user(tg)
+    if active_dialog(tg):
+        return await tmp(chat, "⚠️ Сначала завершите текущий диалог.")
+    n = 2 if (u["search_n"] == 2 and is_prem(u)) else 1
+    # исключаем уже виденные посты (seen_posts). Новый пост автора имеет новый id — покажется.
+    rows = q("""SELECT p.* FROM posts p JOIN users o ON o.tg_id=p.user_id
+                WHERE p.expires>? AND p.user_id!=?
+                  AND o.banned=0 AND o.blocked=0 AND o.muted_until<?
+                  AND p.id NOT IN (SELECT post_id FROM seen_posts WHERE viewer=?)
+                ORDER BY RANDOM() LIMIT ?""", now(), tg, now(), tg, n)
+    if not rows:
+        return await tmp(chat, "😔 Пока нет постов от других. Загляни позже.", 5)
+    for p in rows:
+        await send_post(chat, p, tg)
+        ex("INSERT OR IGNORE INTO seen_posts(viewer, post_id, ts) VALUES(?,?,?)", tg, p["id"], now())
+
+
+QUICK_SET = {"🔍", "🔎", "✉️", "✉", "❌", "⚠️", "⚠", "🏡"}
+
+
+@r.message(F.text.in_(QUICK_SET), F.chat.type == "private", StateFilter(None))
+async def quick_text(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    t = m.text.replace("\ufe0f", "")
+    d = active_dialog(tg)
+    if d:
+        if t == "❌":
+            return await confirm_end(tg, d)
+        if t == "✉":
+            return await open_letter(tg, d, state)
+        if t == "⚠":
+            return await open_report(tg, d)
+        return await general(m)
+    if t == "🏡":
+        await del_msg(m.chat.id, m.message_id)
+        return await send_main(tg)
+    if t in ("🔍", "🔎", "✉"):
+        return await do_search(m.chat.id, tg)
+    await draft(m)
+
+
+@r.callback_query(F.data == "srch")
+async def cb_search(cb: CallbackQuery):
+    await do_search(cb.message.chat.id, cb.from_user.id)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery):
+    await cb.answer("Пост удалён или недоступен", show_alert=True)
+
+
+# ----- черновик и публикация -----
+CT_MAP = {"text": "text", "photo": "photo", "video": "video", "animation": "animation", "audio": "audio",
+          "voice": "voice", "sticker": "sticker", "video_note": "video_note"}
+
+
+async def draft(m: Message):
+    tg = m.from_user.id
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    ct = CT_MAP.get(m.content_type.value if hasattr(m.content_type, "value") else m.content_type)
+    if not ct:
+        return await tmp(tg, "⚠️ Такой тип контента публиковать нельзя (файлы, опросы, геопозиции и т.п.).")
+    if ct != "text" and not is_prem(u):
+        return await tmp(tg, "💎 Публикация медиа доступна только с премиумом.")
+    text = m.text or m.caption or ""
+    if len(text) > POST_MAX:
+        return await tmp(tg, f"⚠️ Слишком длинный пост. Максимум — {POST_MAX} символов.")
+    el = now() - u["last_post"]
+    if el < POST_COOLDOWN:
+        return await tmp(tg, f"⚠️ Подождите 2 минуты перед созданием нового поста\n\nПрошло: {fmin(el)} · Осталось: {fmin(POST_COOLDOWN - el)}", 6)
+    fid = ""
+    if ct == "photo": fid = m.photo[-1].file_id
+    elif ct in ("video", "animation", "audio", "voice", "sticker", "video_note"): fid = getattr(m, ct).file_id
+    kb = KB([[B("Опубликовать", "pub:ok", G, "ok")], [B("Отмена", "pub:x", R, "cross")]])
+    cap = P(("💎 " if is_prem(u) else "") + esc(text)) if text else P("👤 Предпросмотр поста")
+    try:
+        msg, extra = await send_content(tg, ct, fid, cap, kb)
+    except TelegramAPIError:
+        return await tmp(tg, "⚠️ Не удалось создать предпросмотр.")
+    put_draft(tg, ct, text, fid, msg.message_id, extra)
+    track(tg, msg.message_id, "menu")
+    await del_msg(tg, m.message_id)
+
+
+@r.callback_query(F.data.startswith("pub:"))
+async def pub(cb: CallbackQuery):
+    tg = cb.from_user.id
+    d = pop_draft(tg)
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not d:
+        await del_msg(chat, mid)
+        return await cb.answer("Черновик устарел", show_alert=True)
+    for e in d["extra"]:
+        await del_msg(chat, e)
+    await del_msg(chat, mid)
+    if cb.data == "pub:x":
+        return await cb.answer("Отменено")
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await cb.answer(mt, show_alert=True)
+    if now() - u["last_post"] < POST_COOLDOWN:
+        return await cb.answer("⚠️ Подождите 2 минуты перед созданием нового поста", show_alert=True)
+    ex("DELETE FROM posts WHERE user_id=?", tg)  # новый заменяет старый
+    ttl = POST_TTL_PREM if is_prem(u) else POST_TTL
+    pid = ex("INSERT INTO posts(user_id, ctype, text, file_id, created, expires) VALUES(?,?,?,?,?,?)",
+             tg, d["ct"], d["text"], d["fid"], now(), now() + ttl).lastrowid
+    setu(tg, last_post=now())
+    incu(tg, "posts_cnt")
+    if d["ct"] != "text" and d["fid"]:
+        asyncio.create_task(store_media(pid, d["ct"], d["fid"]))   # сохраняем медиа в backup/media
+    await tmp(chat, f"✅ Пост опубликован. Он будет виден {ttl // 3600} ч.", 6)
+    await cb.answer()
+
+
+# ====================== ДИАЛОГИ ======================
+def quick_kb(did):
+    return KB([[B("Завершить", f"dq:end:{did}", R, "cross"), B("Письмо", f"dq:letter:{did}", BL, "mail"),
+                B("Жалоба", f"rp:d:{did}", BL, "warn")]])
+
+
+QUICK_TXT = ("💬 <b>Чат начат</b>\n\nПишите сообщения — они придут собеседнику анонимно.\n\n"
+             "Быстрые кнопки внизу: ❌ завершить · ✉️ письмо · ⚠️ жалоба")
+
+
+def quick_reply_kb():
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌"), KeyboardButton(text="✉️"), KeyboardButton(text="⚠️")]],
+                               resize_keyboard=True, is_persistent=True)
+
+
+def search_reply_kb():
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔍"), KeyboardButton(text="🏡")]],
+                               resize_keyboard=True, is_persistent=True)
+
+
+async def confirm_end(tg, d):
+    m = await bot.send_message(tg, P("⚠️ Вы точно хотите ЗАВЕРШИТЬ чат? Восстановить его не получится."),
+                               reply_markup=KB([[B("ДА", f"dq:yes:{d['id']}", G, "ok"), B("НЕТ", f"dq:no:{d['id']}", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+
+
+async def open_report(tg, d):
+    m = await bot.send_message(tg, P("⚠️ Выберите причину жалобы:"), reply_markup=report_kb("d", d["id"]))
+    track(tg, m.message_id, "menu")
+
+
+async def open_letter(tg, d, state):
+    m = await bot.send_message(tg, P("✉️ Вы можете прислать человеку возможность связаться с вами.\n\n"
+                                    "При желании отправьте записку одним сообщением, затем нажмите «Отправить письмо». "
+                                    "Чат при этом завершится."),
+                               reply_markup=KB([[B("Отправить письмо", "lt:send", G, "mail")], [B("Отмена", "lt:x", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+    await state.set_state(S.letter)
+    await state.update_data(did=d["id"], note="", mid=m.message_id)
+
+
+def rate_kb(did, tg):
+    old = q1("SELECT value FROM ratings WHERE dialog_id=? AND rater=?", did, tg)
+    v = old["value"] if old else 0
+    return KB([[B("Хорошо", f"rate:{did}:1", G if v == 1 else BL, "up"), B("Плохо", f"rate:{did}:-1", R if v == -1 else BL, "down")],
+               [B("Пожаловаться", f"rp:d:{did}", BL, "warn")], [B("Поиск", "srch", BL, "search")]])
+
+
+def closed_kb(did):
+    return KB([[B("Пожаловаться", f"rp:d:{did}", BL, "warn")], [B("Поиск", "srch", BL, "search")]])
+
+
+def dlg_kb(d, tg):
+    if not d["ended"]:
+        return quick_kb(d["id"])
+    return closed_kb(d["id"]) if (d["rate_closed"] or now() - d["ended_at"] > RATE_WINDOW) else rate_kb(d["id"], tg)
+
+
+def other(d, tg): return d["b"] if d["a"] == tg else d["a"]
+
+
+# Большой набор стандартных Unicode-эмодзи, отображаемых Android. Telegram-клиент
+# сам выбирает системный вид эмодзи; в названии темы случайно выбираются шесть разных.
+CHAT_EMOJIS = ['😀', '😃', '😄', '😁', '😆', '😅', '😂', '🙂', '🙃', '😉', '😊', '😍', '🥰', '😘', '😋', '😎', '🤩', '🥳', '😏', '😴', '🤔', '🤗', '🤫', '🤭', '😶', '😐', '😑', '😬', '🙄', '😮', '😯', '😲', '🥺', '😢', '😭', '😤', '😡', '🤯', '🥶', '🥵', '🤠', '🤡', '👻', '💀', '☠️', '👽', '🤖', '🎃', '😺', '😸', '😹', '😻', '😼', '😽', '🙀', '😿', '😾', '🐶', '🐱', '🐭', '🐹', '🐰', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🐦', '🐤', '🦆', '🦅', '🦉', '🦇', '🐺', '🐗', '🐴', '🦄', '🐝', '🪱', '🐛', '🦋', '🐌', '🐞', '🐜', '🪰', '🪲', '🪳', '🦟', '🦗', '🕷️', '🦂', '🐢', '🐍', '🦎', '🦖', '🦕', '🐙', '🦑', '🦐', '🦞', '🦀', '🐡', '🐠', '🐟', '🐬', '🐳', '🦈', '🐊', '🐅', '🐆', '🦓', '🦍', '🦧', '🐘', '🦛', '🦏', '🐪', '🐫', '🦒', '🦘', '🦬', '🐃', '🐂', '🐄', '🐎', '🐖', '🐏', '🐑', '🦙', '🐐', '🦌', '🐕', '🐩', '🦮', '🐈', '🐓', '🦃', '🦚', '🦜', '🦢', '🕊️', '🐇', '🦝', '🦨', '🦡', '🦦', '🦥', '🐁', '🐀', '🐿️', '🦔', '🌵', '🎄', '🌲', '🌳', '🌴', '🌱', '🌿', '☘️', '🍀', '🎍', '🪴', '🎋', '🍃', '🍂', '🍁', '🍄', '🌾', '💐', '🌷', '🌹', '🥀', '🌺', '🌸', '🌼', '🌻', '🌞', '🌝', '🌛', '🌜', '🌚', '🌕', '🌖', '🌗', '🌘', '🌑', '🌒', '🌓', '🌔', '🌙', '⭐', '🌟', '💫', '✨', '☄️', '🌈', '☀️', '⛅', '🌤️', '🌥️', '☁️', '🌦️', '🌧️', '⛈️', '🌩️', '🌨️', '❄️', '☃️', '⛄', '🌬️', '💨', '🌪️', '🌫️', '🌊', '💧', '💦', '🔥', '🎆', '🎇', '🎉', '🎊', '🎈', '🎁', '🎀', '🎗️', '🏆', '🏅', '🥇', '🥈', '🥉', '⚽', '🏀', '🏈', '⚾', '🥎', '🎾', '🏐', '🏉', '🎱', '🏓', '🏸', '🥅', '🏒', '🏑', '🥍', '🏏', '🪃', '🥏', '⛳', '🪁', '🎣', '🤿', '🎽', '🎿', '🛷', '🥌', '🎯', '🪀', '🪄', '🎮', '🕹️', '🎲', '♟️', '🧩', '🧸', '🪅', '🪩', '🎨', '🖼️', '🎭', '🎤', '🎧', '🎼', '🎹', '🥁', '🪘', '🎷', '🎺', '🎸', '🪕', '🎻', '📱', '💻', '⌨️', '🖥️', '🖨️', '🖱️', '💽', '💾', '💿', '📀', '📷', '📸', '📹', '🎥', '📺', '📻', '🎙️', '⏰', '⌚', '⏳', '⌛', '🔋', '🔌', '💡', '🔦', '🕯️', '🪔', '🧯', '🛢️', '💸', '💵', '💴', '💶', '💷', '🪙', '💰', '💳', '💎', '⚖️', '🧰', '🔧', '🔨', '⚒️', '🛠️', '⛏️', '🔩', '⚙️', '🧱', '🪜', '🧲', '🪚', '🪓', '🧪', '🧫', '🧬', '🔬', '🔭', '📡', '💉', '🩹', '🩺', '🩻', '🚪', '🛏️', '🛋️', '🪑', '🚽', '🚿', '🛁', '🪞', '🪟', '🧴', '🧷', '🧹', '🧺', '🧻', '🪣', '🧼', '🫧', '🪥', '🧽', '🧯', '🛒', '🚗', '🚕', '🚙', '🚌', '🚎', '🏎️', '🚓', '🚑', '🚒', '🚐', '🛻', '🚚', '🚛', '🚜', '🛵', '🏍️', '🛺', '🚲', '🛴', '🛹', '🛼', '🚏', '🛣️', '🛤️', '⛽', '🚨', '🚥', '🚦', '🚧', '⚓', '⛵', '🚤', '🛳️', '⛴️', '🚢', '✈️', '🛩️', '🛫', '🛬', '🚁', '🚟', '🚠', '🚡', '🛰️', '🚀', '🛸', '🏠', '🏡', '🏢', '🏣', '🏤', '🏥', '🏦', '🏨', '🏩', '🏪', '🏫', '🏬', '🏭', '🏯', '🏰', '⛪', '🕌', '🛕', '🕍', '⛩️', '🗼', '🗽', '⛲', '🎡', '🎢', '🎠', '🏖️', '🏝️', '🏜️', '🌋', '⛰️', '🏔️', '🗻', '🏕️', '⛺', '🏟️', '🏛️', '🗿']
+
+def chat_topic_title(did):
+    return "".join(random.sample(CHAT_EMOJIS, 6)) + f" · Чат #{did}"
+
+
+async def forum_send_general(text):
+    if not FORUM_CHAT_ID:
+        return
+    try:
+        await bot.send_message(FORUM_CHAT_ID, text, message_thread_id=1)
+    except TelegramAPIError:
+        log.exception("Не удалось отправить сообщение в General форума")
+
+
+async def start_dialog(a, b, post_id=0, a_exist=None):
+    # Лимит созданных диалогов: 5 обычных / 30 с премиумом.
+    au = get_user(a)
+    limit = 30 if au and is_prem(au) else 5
+    created = q1("SELECT COUNT(*) FROM dialogs WHERE a=?", a)[0]
+    if created >= limit:
+        try:
+            await bot.send_message(a, P(f"⚠️ Лимит созданных чатов исчерпан: {limit}."))
+        except TelegramAPIError:
+            pass
+        return None
+    did = ex("INSERT INTO dialogs(a,b,post_id,started,last_act) VALUES(?,?,?,?,?)", a, b, post_id, now(), now()).lastrowid
+    topic_id = 0
+    if FORUM_CHAT_ID:
+        try:
+            topic = await bot.create_forum_topic(FORUM_CHAT_ID, chat_topic_title(did))
+            topic_id = topic.message_thread_id
+            ex("UPDATE dialogs SET forum_topic_id=? WHERE id=?", topic_id, did)
+            await bot.send_message(FORUM_CHAT_ID, f"💬 Чат #{did} создан · участники: {get_user(a)['uid']} / {get_user(b)['uid']}", message_thread_id=topic_id)
+        except TelegramAPIError:
+            log.exception("Не удалось создать тему для диалога #%s", did)
+    txt = P(QUICK_TXT)
+    try:
+        mb = await bot.send_message(b, txt, reply_markup=quick_reply_kb())
+    except (TelegramForbiddenError, TelegramBadRequest):
+        if topic_id:
+            try: await bot.delete_forum_topic(FORUM_CHAT_ID, topic_id)
+            except TelegramAPIError: pass
+        ex("DELETE FROM dialogs WHERE id=?", did)
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", b)
+        return None
+    ex("UPDATE dialogs SET b_msg=?, b_ded=1 WHERE id=?", mb.message_id, did)
+    try:
+        ma = await bot.send_message(a, txt, reply_markup=quick_reply_kb())
+        ex("UPDATE dialogs SET a_msg=?, a_ded=1 WHERE id=?", ma.message_id, did)
+    except TelegramAPIError:
+        pass
+    ex("UPDATE users SET kb_on=1 WHERE tg_id IN (?,?)", a, b)
+    # Убираем кнопки только под тем постом, с которого инициатор начал этот чат.
+    if a_exist:
+        await set_kb(a_exist[0], a_exist[1], None)
+    incu(a, "dialogs_cnt"); incu(b, "dialogs_cnt")
+    await forum_send_general(f"💬 Начат чат #{did}")
+    return did
+
+async def end_dialog(did, by):
+    d = q1("SELECT * FROM dialogs WHERE id=? AND ended=0", did)
+    if not d:
+        return
+    ex("UPDATE dialogs SET ended=1, ended_at=?, ended_by=? WHERE id=?", now(), by, did)
+    if FORUM_CHAT_ID and d["forum_topic_id"]:
+        try:
+            await bot.send_message(FORUM_CHAT_ID, f"Чат #{did} завершён.", message_thread_id=d["forum_topic_id"])
+            await bot.delete_forum_topic(FORUM_CHAT_ID, d["forum_topic_id"])
+        except TelegramAPIError:
+            log.exception("Не удалось удалить тему чата #%s", did)
+    await forum_send_general(f"✅ Чат #{did} завершён")
+    # chatlog НЕ удаляем здесь — даём окно RATE_WINDOW для возможной жалобы/оценки,
+    # удалит janitor. Удаление по жалобе происходит сразу в send_report_log().
+    for tg, mid, col in ((d["a"], d["a_msg"], "a_msg"), (d["b"], d["b_msg"], "b_msg")):
+        notice = "✅ Чат завершён." if tg == by else ("⚠️ Собеседник завершил чат." if by else "⏱ Чат завершён автоматически.")
+        full = P(notice + "\n\nОцените собеседника. Выбор можно изменить в течение 5 минут, затем кнопки станут неактивными, "
+                          "и то, что вы поставили, зачтётся.")
+        kb = rate_kb(did, tg)
+        try:
+            if not (mid and await safe_edit(tg, mid, full, kb)):
+                mid = (await bot.send_message(tg, full, reply_markup=kb)).message_id
+                ex(f"UPDATE dialogs SET {col}=? WHERE id=?", mid, did)
+            track(tg, mid, "menu")
+            # отдельное новое сообщение (редактирование не даёт уведомления): собеседник видит, что чат завершён
+            await bot.send_message(tg, P(notice + "\n\n🔍 Чтобы найти новый пост, нажмите кнопку внизу."), reply_markup=search_reply_kb())
+            ex("UPDATE users SET kb_on=1 WHERE tg_id=?", tg)
+        except TelegramAPIError:
+            pass
+
+
+@r.callback_query(F.data.startswith("pc:"))
+async def pc(cb: CallbackQuery):
+    tg = cb.from_user.id
+    pid = int(cb.data[3:])
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    mk = (cb.message.chat.id, cb.message.message_id)
+    if chat_state(p) == "dead":
+        await set_kb(*mk, DEAD_KB)
+        return await cb.answer("❌ Пост удалён или собеседник недоступен", show_alert=True)
+    if p["user_id"] == tg:
+        return await cb.answer("Это ваш пост", show_alert=True)
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await cb.answer(mt, show_alert=True)
+    if active_dialog(tg):
+        return await cb.answer("⚠️ Сначала завершите текущий диалог", show_alert=True)
+    if active_dialog(p["user_id"]):
+        await set_kb(*mk, post_kb(p, tg))
+        return await cb.answer("⏳ Собеседник сейчас общается с кем-то", show_alert=True)
+    did = await start_dialog(tg, p["user_id"], pid, a_exist=mk)
+    if not did:
+        await set_kb(*mk, DEAD_KB)
+        return await cb.answer("❌ Собеседник недоступен", show_alert=True)
+    await cb.answer("💬 Чат начат")
+
+
+def in_dlg(cb_data_did, tg):
+    d = q1("SELECT * FROM dialogs WHERE id=?", int(cb_data_did))
+    return d if d and tg in (d["a"], d["b"]) else None
+
+
+@r.callback_query(F.data.startswith("dq:"))
+async def dq(cb: CallbackQuery):
+    _, act, did = cb.data.split(":")
+    tg = cb.from_user.id
+    d = in_dlg(did, tg)
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    await del_msg(chat, mid)
+    if not d or d["ended"]:
+        return await cb.answer("Чат уже завершён", show_alert=True)
+    if act == "yes":
+        await end_dialog(d["id"], tg)
+    await cb.answer()
+
+
+@r.message(StateFilter(S.letter))
+async def letter_note(m: Message, state: FSMContext):
+    txt = (m.text or m.caption or "").strip()[:400]
+    if not txt:
+        return await tmp(m.chat.id, "⚠️ Записка — только текст.")
+    await state.update_data(note=txt)
+    await del_msg(m.chat.id, m.message_id)
+    await tmp(m.chat.id, "✅ Записка сохранена. Нажмите «Отправить письмо».", 3)
+
+
+@r.callback_query(F.data.startswith("lt:"))
+async def lt(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    act, tg = parts[1], cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if act == "x":
+        await state.clear()
+        await del_msg(chat, mid)
+        return await cb.answer("Отменено")
+    if act == "send":
+        data = await state.get_data()
+        await state.clear()
+        d = in_dlg(data.get("did", 0), tg) if data.get("did") else None
+        await del_msg(chat, mid)
+        if not d or d["ended"]:
+            return await cb.answer("Чат уже завершён", show_alert=True)
+        to = other(d, tg)
+        lid = ex("INSERT INTO letters(from_id,to_id,ts) VALUES(?,?,?)", tg, to, now()).lastrowid
+        note = data.get("note", "")
+        body = "🔔 С вами хочет кто-то связаться. Воспользуйтесь кнопками ниже чтобы начать чат. Вы можете игнорировать это сообщение."
+        text = P(body) + (f"\n\n<blockquote>{esc(note)}</blockquote>" if note else "")
+        try:
+            mm = await bot.send_message(to, text, reply_markup=KB([[B("Начать чат", f"lt:acc:{lid}", G, "chat")],
+                                                                    [B("Отказать", f"lt:no:{lid}", R, "cross")]]))
+            track(to, mm.message_id, "menu")
+        except TelegramAPIError:
+            pass
+        await end_dialog(d["id"], tg)
+        return await cb.answer("✉️ Письмо отправлено")
+    lid = int(parts[2])
+    L = q1("SELECT * FROM letters WHERE id=?", lid)
+    if not L or L["to_id"] != tg:
+        return await cb.answer("Недоступно", show_alert=True)
+    if act == "no":
+        await safe_edit(chat, mid, P("❌ Вы отказали."), None)
+        return await cb.answer()
+    if active_dialog(tg) or active_dialog(L["from_id"]):
+        return await cb.answer("⏳ Вы или собеседник сейчас в диалоге", show_alert=True)
+    did = await start_dialog(tg, L["from_id"], 0, a_exist=(chat, mid))
+    if not did:
+        await safe_edit(chat, mid, P("❌ Собеседник недоступен."), None)
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rate:"))
+async def rate(cb: CallbackQuery):
+    _, did, val = cb.data.split(":")
+    tg, val = cb.from_user.id, int(val)
+    d = in_dlg(did, tg)
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not d or not d["ended"]:
+        return await cb.answer("Оценивать можно только после конца диалога", show_alert=True)
+    if now() - d["ended_at"] > RATE_WINDOW:
+        await set_kb(chat, mid, closed_kb(d["id"]))
+        return await cb.answer("⌛ Время для оценки истекло — выбор зачтён", show_alert=True)
+    target = other(d, tg)
+    old = q1("SELECT value FROM ratings WHERE dialog_id=? AND rater=?", d["id"], tg)
+    if old and old["value"] == val:
+        return await cb.answer("Этот выбор уже сохранён")
+    if old:
+        incu(target, "likes" if old["value"] == 1 else "dislikes", -1)
+    incu(target, "likes" if val == 1 else "dislikes", 1)
+    ex("INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?)", d["id"], tg, target, val, now())
+    await set_kb(chat, mid, rate_kb(d["id"], tg))
+    await cb.answer("✅ Оценка сохранена. Изменить можно в течение 5 минут после конца диалога.")
+
+
+# ====================== ЖАЛОБЫ ======================
+def report_kb(kind, ref):
+    rows = [[B(t, f"rc:{kind}:{ref}:{i}", BL)] for i, t in enumerate(REASONS)]
+    rows.append([B("Отмена", f"rx:{kind}:{ref}", R, "cross")])
+    return KB(rows)
+
+
+def restore_kb(kind, ref, tg):
+    if kind == "p":
+        p = q1("SELECT * FROM posts WHERE id=?", int(ref))
+        return post_kb(p, tg) if p and chat_state(p) != "dead" else DEAD_KB
+    if kind == "d":
+        d = q1("SELECT * FROM dialogs WHERE id=?", int(ref))
+        return dlg_kb(d, tg) if d else None
+    a = q1("SELECT * FROM anons WHERE id=?", int(ref))
+    return anon_kb(a) if a else None
+
+
+@r.callback_query(F.data.startswith("rp:"))
+async def rp(cb: CallbackQuery):
+    _, kind, ref = cb.data.split(":")
+    await set_kb(cb.message.chat.id, cb.message.message_id, report_kb(kind, ref))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rx:"))
+async def rx(cb: CallbackQuery):
+    _, kind, ref = cb.data.split(":")
+    dd = q1("SELECT * FROM dialogs WHERE id=?", int(ref)) if kind == "d" else None
+    if dd and not dd["ended"]:
+        await del_msg(cb.message.chat.id, cb.message.message_id)
+    else:
+        await set_kb(cb.message.chat.id, cb.message.message_id, restore_kb(kind, ref, cb.from_user.id))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("rc:"))
+async def rc(cb: CallbackQuery):
+    _, kind, ref, i = cb.data.split(":")
+    tg = cb.from_user.id
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    post_id = 0
+    if kind == "p":
+        p = q1("SELECT * FROM posts WHERE id=?", int(ref))
+        if not p:
+            await set_kb(chat, mid, DEAD_KB)
+            return await cb.answer("Пост уже удалён", show_alert=True)
+        target, post_id = p["user_id"], p["id"]
+    elif kind == "d":
+        d = q1("SELECT * FROM dialogs WHERE id=?", int(ref))
+        if not d or tg not in (d["a"], d["b"]):
+            return await cb.answer("Недоступно", show_alert=True)
+        target = other(d, tg)
+    else:
+        a = q1("SELECT * FROM anons WHERE id=?", int(ref))
+        if not a:
+            return await cb.answer("Недоступно", show_alert=True)
+        target, post_id = a["from_id"], a["id"]
+    dd = q1("SELECT * FROM dialogs WHERE id=?", int(ref)) if kind == "d" else None
+    if dd and not dd["ended"]:
+        await del_msg(chat, mid)
+    else:
+        await set_kb(chat, mid, restore_kb(kind, ref, tg))
+    if q1("SELECT 1 FROM reports WHERE reporter=? AND target=? AND status='open'", tg, target):
+        return await cb.answer("Вы уже отправили жалобу на этого пользователя", show_alert=True)
+    rid = ex("INSERT INTO reports(reporter,target,reason,kind,post_id,created) VALUES(?,?,?,?,?,?)",
+             tg, target, REASONS[int(i)], kind, (int(ref) if kind == "d" else post_id), now()).lastrowid
+    await cb.answer("✅ Жалоба отправлена администрации")
+    rep_row = q1("SELECT * FROM reports WHERE id=?", rid)
+    for s_ in staff_ids():
+        await send_report_card(s_, rep_row)
+    if kind == "d":
+        await send_dialog_log(int(ref), rid, tg, target)
+
+
+async def send_dialog_log(did, rid, reporter, target):
+    rows = q("SELECT * FROM chatlog WHERE dialog_id=? ORDER BY ts", did)
+    if rows:
+        who = {reporter: "ЖАЛОБЩИК", target: "НА КОГО ЖАЛОБА"}
+        uid = {t: get_user(t)["uid"] for t in who}
+        lines = [f"Жалоба #{rid} · диалог #{did} · {fdt(now())}", f"ЖАЛОБЩИК: {uid[reporter]} ({reporter})",
+                 f"НА КОГО ЖАЛОБА: {uid[target]} ({target})", ""]
+        for x in rows:
+            body = x["text"] or ""
+            tag = "" if x["ctype"] == "text" else f"[{x['ctype']}] "
+            lines.append(f"[{datetime.fromtimestamp(x['ts'], TZ).strftime('%H:%M:%S')}] {who.get(x['sender'], x['sender'])}: {tag}{body}")
+        data = "\n".join(lines).encode("utf-8")
+        for s_ in staff_ids():
+            try:
+                await bot.send_document(s_, BufferedInputFile(data, filename=f"dialog_{did}_report_{rid}.txt"),
+                                        caption=f"📄 Диалог по жалобе #{rid}")
+            except TelegramAPIError:
+                pass
+    ex("DELETE FROM chatlog WHERE dialog_id=?", did)    # сразу после отправки жалобы
+
+
+def report_kb_staff(rid):
+    return KB([[B("Предупреждение", f"ar:w:{rid}", BL, "warn"), B("Страйк", f"ar:s:{rid}", BL, "stop")],
+               [B("Бан", f"ar:b:{rid}", R, "stop"), B("Удалить пост", f"ar:dp:{rid}", R, "cross")],
+               [B("Закрыть", f"ar:c:{rid}", G, "ok")]])
+
+
+async def send_report_card(chat, rep):
+    tgt, rpt = get_user(rep["target"]), get_user(rep["reporter"])
+    kinds = {"p": "пост", "d": "диалог", "a": "анонимное сообщение"}
+    if rep["kind"] == "p" and rep["post_id"]:
+        p = q1("SELECT * FROM posts WHERE id=?", rep["post_id"])
+        if p:
+            await send_post(chat, p, chat, with_kb=False)
+    reported_text = ""
+    if rep["kind"] == "p" and rep["post_id"]:
+        pp = q1("SELECT text FROM posts WHERE id=?", rep["post_id"])
+        reported_text = (pp["text"] if pp else "") or "[пост без текста / медиа]"
+    elif rep["kind"] == "a":
+        aa = q1("SELECT text FROM anons WHERE id=?", rep["post_id"]) if rep["post_id"] else None
+        reported_text = (aa["text"] if aa else "") or "[текст анонимного сообщения недоступен]"
+    elif rep["kind"] == "d":
+        last = q1("SELECT text FROM chatlog WHERE dialog_id=? AND sender=? ORDER BY ts DESC LIMIT 1", (rep["post_id"] or 0), rep["target"])
+        reported_text = (last["text"] if last else "") or "[сообщение не сохранено]"
+    text = T("⚠️ <b>Жалоба #{id}</b> ({k})\nПричина: {r}\nТекст, на который жалоба: <blockquote>{content}</blockquote>\n\nОт: {ru} · <code>{rt}</code> · {rn}\n"
+             "На: {tu} · <code>{tt}</code> · {tn}\nНарушения цели — {sq}",
+             id=rep["id"], k=kinds.get(rep["kind"], "?"), r=rep["reason"], content=(reported_text[:400] or "—"), ru=rpt["uid"], rt=rpt["tg_id"], rn=uname(rpt),
+             tu=tgt["uid"], tt=tgt["tg_id"], tn=uname(tgt), sq=squares(tgt["warns"]))
+    try:
+        m = await bot.send_message(chat, text, reply_markup=report_kb_staff(rep["id"]))
+        track(chat, m.message_id, "menu")
+    except TelegramAPIError:
+        pass
+
+
+@r.message(Command("report_list"), Staff())
+async def c_rlist(m: Message):
+    rows = q("SELECT * FROM reports WHERE status='open' ORDER BY id DESC LIMIT 30")
+    if not rows:
+        return await m.answer(P("✅ Открытых жалоб нет."))
+    lines = [P("⚠️ <b>Открытые жалобы</b>\n")] + [
+        f"#{x['id']} · {esc(x['reason'])} · на {esc(get_user(x['target'])['uid'])} · {fdt(x['created'])}" for x in rows]
+    await m.answer("\n".join(lines), reply_markup=KB([[B(f"Открыть #{x['id']}", f"ar:o:{x['id']}", BL, "warn")] for x in rows[:10]]))
+
+
+@r.callback_query(F.data.startswith("ar:"), Staff())
+async def ar(cb: CallbackQuery, state: FSMContext):
+    _, act, rid = cb.data.split(":")
+    rep = q1("SELECT * FROM reports WHERE id=?", int(rid))
+    if not rep:
+        return await cb.answer("Жалоба не найдена", show_alert=True)
+    if act == "o":
+        await send_report_card(cb.from_user.id, rep)
+        return await cb.answer()
+    if rep["status"] != "open":
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Уже обработано", show_alert=True)
+    if act == "c":
+        ex("UPDATE reports SET status='closed', handled_by=? WHERE id=?", cb.from_user.id, rep["id"])
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Закрыто")
+    names = {"w": "текст предупреждения", "s": "причину страйка", "b": "причину бана", "dp": "причину удаления поста"}
+    await state.set_state(S.adm)
+    await state.update_data(act=act, target=rep["target"], rid=rep["id"])
+    await cb.message.answer(P(f"✍️ Напишите {names[act]} — пользователь получит её цитатой. «-» — без причины, /cancel — отмена."))
+    await cb.answer()
+
+
+@r.callback_query(F.data.startswith("adel:"), Staff())
+async def adel(cb: CallbackQuery, state: FSMContext):
+    p = q1("SELECT * FROM posts WHERE id=?", int(cb.data[5:]))
+    if not p:
+        await set_kb(cb.message.chat.id, cb.message.message_id, DEAD_KB)
+        return await cb.answer("Пост уже удалён", show_alert=True)
+    await state.set_state(S.adm)
+    await state.update_data(act="dp", target=p["user_id"], rid=0)
+    await cb.message.answer("✍️ Причина удаления поста (можно «-» без причины, /cancel — отмена):")
+    await cb.answer()
+
+
+@r.message(StateFilter(S.adm), F.text, Staff())
+async def adm_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    reason = "" if m.text.strip() == "-" else m.text.strip()
+    res = await perform(d["act"], d["target"], reason)
+    if d.get("rid"):
+        ex("UPDATE reports SET status='done', handled_by=? WHERE id=?", m.from_user.id, d["rid"])
+    if d.get("sid"):
+        ex("UPDATE support SET status='closed', text='' WHERE id=?", d["sid"])
+    await m.answer(res)
+
+
+# ====================== АНОНИМНЫЕ СООБЩЕНИЯ ПОД ПОСТОМ ======================
+def anon_kb(a):
+    st = "dead" if get_user(a["from_id"])["blocked"] else ("busy" if active_dialog(a["from_id"]) else "free")
+    return KB([[B("Начать чат", f"ac:{a['id']}", {"free": G, "busy": BL, "dead": R}[st], "chat")],
+               [B("Пожаловаться", f"rp:a:{a['id']}", BL, "warn")]])
+
+
+@r.callback_query(F.data.startswith("pa:"))
+async def pa(cb: CallbackQuery, state: FSMContext):
+    tg = cb.from_user.id
+    p = q1("SELECT * FROM posts WHERE id=?", int(cb.data[3:]))
+    if chat_state(p) == "dead":
+        await set_kb(cb.message.chat.id, cb.message.message_id, DEAD_KB)
+        return await cb.answer("❌ Пост недоступен", show_alert=True)
+    if p["user_id"] == tg:
+        return await cb.answer("Это ваш пост", show_alert=True)
+    if not get_user(p["user_id"])["anon_on"]:
+        return await cb.answer("🔕 Автор отключил анонимные сообщения", show_alert=True)
+    if mt := mute_text(get_user(tg)):
+        return await cb.answer(mt, show_alert=True)
+    if now() - ANON_CD.get(tg, 0) < 30:
+        return await cb.answer("⏳ Подождите немного перед следующим сообщением", show_alert=True)
+    m = await cb.message.answer(P("💭 Напишите анонимное сообщение автору поста. Одним сообщением."),
+                                reply_markup=KB([[B("Отмена", "pax", R, "cross")]]))
+    track(cb.message.chat.id, m.message_id, "menu")
+    await state.set_state(S.anon)
+    await state.update_data(pid=p["id"], mid=m.message_id)
+    await cb.answer()
+
+
+@r.callback_query(F.data == "pax")
+async def pax(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await del_msg(cb.message.chat.id, cb.message.message_id)
+    await cb.answer("Отменено")
+
+
+@r.message(StateFilter(S.anon))
+async def anon_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    tg = m.from_user.id
+    text = (m.text or m.caption or "").strip()
+    if not text:
+        return await tmp(tg, "⚠️ Анонимное сообщение — только текст.")
+    await state.clear()
+    text = text[:400]
+    await del_msg(tg, m.message_id)
+    p = q1("SELECT * FROM posts WHERE id=?", d["pid"])
+    if chat_state(p) == "dead":
+        await del_msg(tg, d["mid"])
+        return await tmp(tg, "❌ Пост уже недоступен.")
+    aid = ex("INSERT INTO anons(from_id,to_id,post_id,ts,text) VALUES(?,?,?,?,?)", tg, p["user_id"], p["id"], now(), text).lastrowid
+    ANON_CD[tg] = now()
+    a = q1("SELECT * FROM anons WHERE id=?", aid)
+    try:
+        mm = await bot.send_message(p["user_id"], T("💭 <b>Анонимное сообщение к вашему посту</b>\n\n<blockquote>{t}</blockquote>", t=text),
+                                    reply_markup=anon_kb(a))
+        track(p["user_id"], mm.message_id, "menu")
+        res = "✅ Отправлено."
+    except TelegramAPIError:
+        res = "❌ Не удалось доставить."
+    await safe_edit(tg, d["mid"], P(res), None)
+    del_later(tg, d["mid"], 3)
+
+
+@r.callback_query(F.data.startswith("ac:"))
+async def ac(cb: CallbackQuery):
+    tg = cb.from_user.id
+    a = q1("SELECT * FROM anons WHERE id=?", int(cb.data[3:]))
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if not a or a["to_id"] != tg:
+        return await cb.answer("Недоступно", show_alert=True)
+    if active_dialog(tg):
+        return await cb.answer("⚠️ Сначала завершите текущий диалог", show_alert=True)
+    if active_dialog(a["from_id"]):
+        await set_kb(chat, mid, anon_kb(a))
+        return await cb.answer("⏳ Собеседник сейчас общается с кем-то", show_alert=True)
+    did = await start_dialog(tg, a["from_id"], 0, a_exist=(chat, mid))
+    if not did:
+        await set_kb(chat, mid, None)
+        return await cb.answer("❌ Собеседник недоступен", show_alert=True)
+    await cb.answer("💬 Чат начат")
+
+
+# ====================== МЕНЮ-НАВИГАЦИЯ ======================
+@r.callback_query(F.data.regexp(r"^(m|s):"))
+async def nav(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    tg = cb.from_user.id
+    u = get_user(tg)
+    kind, act = cb.data.split(":")
+    chat, mid = cb.message.chat.id, cb.message.message_id
+    if kind == "m":
+        if act == "main":
+            t, k = v_main(tg)
+        elif act == "profile":
+            t, k = v_profile(tg)
+        elif act == "rules":
+            t, k = P(RULES_TXT), KB([BACK("m:main")])
+        elif act == "settings":
+            t, k = v_settings()
+        elif act == "prem":
+            t, k = v_prem()
+        elif act == "ref":
+            t, k = await v_ref(tg)
+        elif act == "adm":
+            if not is_admin(tg):
+                return await cb.answer()
+            t, k = v_admin()
+        elif act == "promo":
+            await state.set_state(S.promo)
+            await state.update_data(mid=mid)
+            t, k = P("🚀 Чтобы активировать промокод введи его снизу."), KB([BACK("m:main")])
+        elif act == "req":
+            if not is_staff(tg):
+                return await cb.answer()
+            rows = q("SELECT * FROM support WHERE status='open' ORDER BY id LIMIT 20")
+            t = P(f"🕵🏻‍♂️ <b>Запросы</b>\n\nОткрытых: {len(rows)}")
+            k = KB([[B(f"Запрос #{x['id']} · {get_user(x['user_id'])['uid']}", f"sq:o:{x['id']}", BL, "agent")] for x in rows]
+                   + [BACK("m:main")])
+        else:
+            return await cb.answer()
+    else:
+        if act == "support":
+            el = now() - u["last_support"]
+            if el < SUPPORT_COOLDOWN:
+                return await cb.answer(f"⏳ Следующее обращение через {fmin(SUPPORT_COOLDOWN - el)}", show_alert=True)
+            await state.set_state(S.support)
+            await state.update_data(mid=mid)
+            t = P("🕵🏻‍♂️ Задай свой вопрос и вам ответит агент поддержки.\n\nСвязываться можно раз в 10 минут. Пишите все в одном сообщении.")
+            k = KB([BACK("m:settings")])
+        elif act == "anon":
+            t, k = v_anon(u)
+        elif act == "prem":
+            t, k = v_prem()
+        elif act == "search":
+            t, k = v_search(u)
+        elif act == "stats":
+            t, k = v_stats(u)
+        else:
+            return await cb.answer()
+    await show(cb, t, k)
+    await cb.answer()
+
+
+@r.callback_query(F.data.regexp(r"^(t:|sn:)"))
+async def toggles(cb: CallbackQuery):
+    tg = cb.from_user.id
+    u = get_user(tg)
+    if cb.data == "t:anon":
+        setu(tg, anon_on=0 if u["anon_on"] else 1)
+        t, k = v_anon(get_user(tg))
+    elif cb.data == "t:stats":
+        if u["stats_on"] and not is_prem(u):
+            return await cb.answer("💎 Отключить статистику под постом можно только с премиумом", show_alert=True)
+        setu(tg, stats_on=0 if u["stats_on"] else 1)
+        t, k = v_stats(get_user(tg))
+    else:
+        n = int(cb.data[3:])
+        if n == 2 and not is_prem(u):
+            return await cb.answer("💎 Поиск по двум постам доступен с премиумом", show_alert=True)
+        setu(tg, search_n=n)
+        t, k = v_search(get_user(tg))
+    await show(cb, t, k)
+    await cb.answer()
+
+
+# ====================== ПРОМОКОДЫ ======================
+@r.message(StateFilter(S.promo))
+async def promo_in(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    d = await state.get_data()
+    u = get_user(tg)
+    code = (m.text or "").strip().lower()
+    await del_msg(tg, m.message_id)
+    wait = u["promo_fail"] + 60 - now()
+    if wait > 0:
+        return await tmp(tg, "⚠️ Попробуйте снова через 1 минуту.", 3)
+    pr = q1("SELECT * FROM promos WHERE code=?", code) if code else None
+    if not pr or pr["uses_left"] <= 0 or q1("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", code, tg):
+        setu(tg, promo_fail=now())
+        return await tmp(tg, "❌ Промокод неверный", 1.5)
+    ex("UPDATE promos SET uses_left=uses_left-1 WHERE code=?", code)
+    ex("INSERT INTO promo_uses VALUES(?,?)", code, tg)
+    apply_promo_kind(tg, pr["kind"])
+    await state.clear()
+    await safe_edit(tg, d["mid"], T("✅ Промокод активирован!\n\n💎 Премиум: {p}", p=prem_line(get_user(tg))), KB([BACK("m:main")]))
+
+
+# ====================== ПОДДЕРЖКА ======================
+@r.message(StateFilter(S.support))
+async def support_in(m: Message, state: FSMContext):
+    tg = m.from_user.id
+    d = await state.get_data()
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    if now() - u["last_support"] < SUPPORT_COOLDOWN:
+        await state.clear()
+        return await tmp(tg, "⏳ Связываться можно раз в 10 минут.")
+    await state.clear()
+    text = (m.text or m.caption or "").strip()[:400] or f"[{m.content_type}]"
+    sid = ex("INSERT INTO support(user_id, text, created) VALUES(?,?,?)", tg, text, now()).lastrowid
+    setu(tg, last_support=now())
+    await safe_edit(tg, d["mid"], P(f"Запрос #️⃣{kc(sid)} принят в обработку. Время ответа от 1 минуты до 24 часов."),
+                    KB([BACK("m:settings")]))
+    await del_msg(tg, m.message_id) if m.text else None
+    for s in staff_ids():
+        await send_support_card(s, sid)
+        if not m.text:
+            try:
+                await m.copy_to(s)
+            except TelegramAPIError:
+                pass
+
+
+def support_kb(sid):
+    return KB([[B("Ответить", f"sq:r:{sid}", G, "mail")],
+               [B("Предупредить", f"sq:w:{sid}", BL, "warn"), B("Забанить", f"sq:b:{sid}", R, "stop")],
+               [B("Закрыть", f"sq:c:{sid}", BL, "ok")]])
+
+
+async def send_support_card(chat, sid):
+    s = q1("SELECT * FROM support WHERE id=?", sid)
+    if not s:
+        return
+    u = get_user(s["user_id"])
+    t = T("🕵🏻‍♂️ <b>Запрос #{id}</b>\n\nОт: {un} · TG ID: <code>{tg}</code> · ID: <code>{uid}</code>\n\n<blockquote>{t}</blockquote>",
+          id=sid, un=uname(u), tg=u["tg_id"], uid=u["uid"], t=s["text"] or "—")
+    try:
+        m = await bot.send_message(chat, t, reply_markup=support_kb(sid))
+        track(chat, m.message_id, "menu")
+    except TelegramAPIError:
+        pass
+
+
+@r.callback_query(F.data.startswith("sq:"), Staff())
+async def sq(cb: CallbackQuery, state: FSMContext):
+    _, act, sid = cb.data.split(":")
+    s = q1("SELECT * FROM support WHERE id=?", int(sid))
+    if not s:
+        return await cb.answer("Не найдено", show_alert=True)
+    if act == "o":
+        await send_support_card(cb.from_user.id, s["id"])
+        return await cb.answer()
+    if s["status"] != "open":
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Уже обработано", show_alert=True)
+    if act == "c":
+        ex("UPDATE support SET status='closed', text='', answered_by=? WHERE id=?", cb.from_user.id, s["id"])
+        await set_kb(cb.message.chat.id, cb.message.message_id, None)
+        return await cb.answer("Закрыто")
+    if act == "r":
+        await state.set_state(S.reply)
+        await state.update_data(sid=s["id"])
+        await cb.message.answer(P(f"✍️ Напишите ответ на запрос #️⃣{kc(s['id'])} (/cancel — отмена):"))
+        return await cb.answer()
+    await state.set_state(S.adm)
+    await state.update_data(act=act, target=s["user_id"], rid=0, sid=s["id"])
+    await cb.message.answer("✍️ Напишите текст/причину — пользователь получит её цитатой («-» без причины, /cancel — отмена):")
+    await cb.answer()
+
+
+@r.message(StateFilter(S.reply), F.text, Staff())
+async def reply_in(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    s = q1("SELECT * FROM support WHERE id=?", d["sid"])
+    if not s or s["status"] != "open":
+        return await m.answer("Запрос уже обработан.")
+    ok = await notify(s["user_id"], T(f"Запрос #️⃣{kc(s['id'])}\n\n<blockquote>{{t}}</blockquote>", t=m.text))
+    ex("UPDATE support SET status='answered', text='', answered_by=? WHERE id=?", m.from_user.id, s["id"])
+    await m.answer("✅ Ответ отправлен." if ok else "✅ Ответ сохранён — придёт после запуска бота пользователем.")
+
+
+# ====================== ПРЕМИУМ ======================
+@r.callback_query(F.data.startswith("buy:"))
+async def buy(cb: CallbackQuery):
+    days = int(cb.data[4:])
+    if days not in PREM_PRICES:
+        return await cb.answer()
+    tg = cb.from_user.id
+    await bot.send_invoice(tg, title=f"Премиум AnonBit — {days // 30} мес", description="Премиум-возможности в боте",
+                           payload=f"prem:{tg}:{days}", currency="XTR",
+                           prices=[LabeledPrice(label=f"Премиум {days // 30} мес", amount=PREM_PRICES[days])])
+    await cb.answer("Чек создан ⬇️")
+
+
+@r.pre_checkout_query()
+async def pre_checkout(q_: PreCheckoutQuery):
+    u = get_user(q_.from_user.id)
+    if u and u["banned"] and q_.from_user.id not in ADMINS:
+        return await q_.answer(ok=False, error_message="Вы заблокированы.")
+    await q_.answer(ok=True)
+
+
+@r.message(F.successful_payment)
+async def paid(m: Message):
+    pl = m.successful_payment.invoice_payload.split(":")
+    tg = m.from_user.id
+    if pl[0] == "prem":
+        add_premium(tg, days=int(pl[2]))
+        await m.answer(T("💎 Премиум активирован!\n\nАктивен до: {d}", d=fdt(get_user(tg)["premium_until"])))
+
+
+# ====================== my_chat_member ======================
+@r.my_chat_member()
+async def mcm(ev: ChatMemberUpdated):
+    if ev.chat.type != "private":
+        return
+    tg = ev.from_user.id
+    if ev.new_chat_member.status in (ChatMemberStatus.KICKED, ChatMemberStatus.LEFT):
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", tg)
+        d = active_dialog(tg)
+        if d:
+            await end_dialog(d["id"], 0)
+    elif ev.new_chat_member.status == ChatMemberStatus.MEMBER:
+        ex("UPDATE users SET blocked=0 WHERE tg_id=?", tg)
+
+
+# ====================== ОБЩИЙ ОБРАБОТЧИК: чат / пост ======================
+RELAY_BLOCK = {"document", "poll", "location", "venue", "contact", "dice", "game", "invoice"}
+MEDIA_TYPES = {"photo", "video", "animation", "sticker", "video_note", "voice", "audio"}
+MEDIA_MIN_MSGS = 3
+
+
+@r.message(F.chat.type == "private")
+async def general(m: Message):
+    if m.text and m.text.startswith("/"):
+        return
+    tg = m.from_user.id
+    d = active_dialog(tg)
+    ctype = m.content_type.value if hasattr(m.content_type, "value") else m.content_type
+    if not d:
+        return await draft(m)
+    u = get_user(tg)
+    if mt := mute_text(u):
+        return await tmp(tg, mt)
+    if ctype in RELAY_BLOCK:
+        return await tmp(tg, "⚠️ Такой тип сообщений в чате отправлять нельзя.", 3)
+    body = (m.text or m.caption or "").strip()
+    if len(body) > 400:
+        return await tmp(tg, "⚠️ Максимальная длина сообщения — 400 символов.")
+    if ctype in MEDIA_TYPES and (d["a_cnt"] < MEDIA_MIN_MSGS or d["b_cnt"] < MEDIA_MIN_MSGS):
+        return await tmp(tg, "⚠️ Медиа, стикеры и гифки можно отправлять, когда каждый из собеседников написал минимум по 3 сообщения.", 5)
+    to = other(d, tg)
+    try:
+        await m.copy_to(to)
+    except (TelegramForbiddenError, TelegramBadRequest):
+        ex("UPDATE users SET blocked=1 WHERE tg_id=?", to)
+        await end_dialog(d["id"], 0)
+        return
+    col = "a_cnt" if tg == d["a"] else "b_cnt"
+    ex(f"UPDATE dialogs SET last_act=?, had_msg=1, {col}={col}+1 WHERE id=?", now(), d["id"])
+    ex("INSERT INTO chatlog VALUES(?,?,?,?,?)", d["id"], tg, now(), ctype, body[:400])
+    if FORUM_CHAT_ID and d["forum_topic_id"]:
+        try:
+            who = get_user(tg)["uid"]
+            await bot.send_message(FORUM_CHAT_ID, f"<b>{esc(who)}</b>: {esc(body[:400]) or '[' + ctype + ']'}", message_thread_id=d["forum_topic_id"])
+        except TelegramAPIError:
+            log.exception("Не удалось отразить сообщение в теме диалога #%s", d["id"])
+    incu(tg, "msgs")
+
+
+# ====================== MIDDLEWARE ======================
+class Gate(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        fu = event.from_user
+        if fu is None:
+            return
+        chat = event.chat if isinstance(event, Message) else (event.message.chat if event.message else None)
+        if chat is not None and chat.type != "private":
+            return
+        u = ensure_user(fu)
+        data["u"] = u
+        if u["banned"] and fu.id not in ADMINS:
+            if isinstance(event, CallbackQuery):
+                await event.answer("🚫 Вы заблокированы навсегда.", show_alert=True)
+            else:
+                await event.answer(P("🚫 Вы заблокированы навсегда."))
+            return
+        if needs_captcha(u):
+            if u["captcha_deadline"] and u["captcha_deadline"] < now():
+                await do_ban(fu.id, "Капча не пройдена за 12 часов")
+                return
+            is_cap = isinstance(event, CallbackQuery) and (event.data or "").startswith("cap:")
+            is_start = isinstance(event, Message) and (event.text or "").startswith("/start")
+            if not (is_cap or is_start):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("🤖 Сначала пройдите проверку: отправьте /start", show_alert=True)
+                else:
+                    await tmp(fu.id, "🤖 Сначала пройдите проверку на робота — отправьте /start", 5)
+                return
+        if isinstance(event, CallbackQuery) and event.message:
+            ex("UPDATE tracked SET ts=? WHERE chat_id=? AND msg_id=? AND kind!='panel'", now(), event.message.chat.id, event.message.message_id)
+        return await handler(event, data)
+
+
+# ====================== ФОНОВЫЕ ЗАДАЧИ ======================
+async def expire_msg(chat, mid):
+    await safe_edit(chat, mid, P("⚠️ Сообщение неактивно и будет удалено через 5 сек."), None)
+    await asyncio.sleep(5)
+    await del_msg(chat, mid)
+
+
+async def janitor():
+    while True:
+        try:
+            t = now()
+            ex("DELETE FROM posts WHERE expires<=?", t)
+            sweep_media()                              # медиа истёкших/удалённых постов — с диска
+            ex("DELETE FROM seen_posts WHERE post_id NOT IN (SELECT id FROM posts)")
+            ex("DELETE FROM chatlog WHERE dialog_id IN (SELECT id FROM dialogs WHERE ended=1 AND ended_at<?)", t - RATE_WINDOW)
+            for d in q("SELECT * FROM dialogs WHERE ended=0"):
+                # Ожидаем именно первый ответ второго участника (b). Премиум инициатора даёт 24 часа.
+                if d["b_cnt"] == 0:
+                    owner = get_user(d["a"])
+                    timeout = CHAT_TIMEOUT_PREM if owner and is_prem(owner) else CHAT_TIMEOUT
+                    age = t - d["started"]
+                    if age >= timeout:
+                        await end_dialog(d["id"], 0)
+                    elif age >= timeout - 3600 and not d["warned"]:
+                        ex("UPDATE dialogs SET warned=1 WHERE id=?", d["id"])
+                        try:
+                            await bot.send_message(d["a"], P("⏳ Собеседник ещё не ответил. Через час чат будет автоматически удалён."))
+                            await bot.send_message(d["b"], P("⏳ Вы ещё не ответили в чате. Через час он будет автоматически удалён."))
+                        except TelegramAPIError:
+                            pass
+            for d in q("SELECT * FROM dialogs WHERE ended=1 AND rate_closed=0 AND ended_at<?", t - RATE_WINDOW):
+                ex("UPDATE dialogs SET rate_closed=1 WHERE id=?", d["id"])
+                for tg, mid in ((d["a"], d["a_msg"]), (d["b"], d["b_msg"])):
+                    if mid:
+                        await set_kb(tg, mid, closed_kb(d["id"]))
+            for x in q("SELECT * FROM tracked WHERE ts<? AND kind!='panel'", t - IDLE_TTL):
+                ex("DELETE FROM tracked WHERE chat_id=? AND msg_id=?", x["chat_id"], x["msg_id"])
+                asyncio.create_task(expire_msg(x["chat_id"], x["msg_id"]))
+        except Exception:
+            log.exception("janitor")
+        await asyncio.sleep(10)
+
+
+@r.errors()
+async def on_error(ev):
+    log.exception("Handler error: %s", ev.exception)
+    return True
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    log.info('База данных: %s · Бэкап: %s · Форум: %s', DB_FILE, BACKUP_DIR, FORUM_CHAT_ID or 'не задан')
+    dp = Dispatcher(storage=SqliteStorage())
+    r.message.outer_middleware(Gate())
+    r.callback_query.outer_middleware(Gate())
+    dp.include_router(r)
+    try:
+        me = await bot.get_me()      # сразу видно, если токен неверный
+        log.info("Бот запущен: @%s", me.username)
+    except Exception:
+        log.exception("Не удалось подключиться к Telegram — проверьте BOT_TOKEN")
+        raise
+    asyncio.create_task(janitor())
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
