@@ -6,12 +6,15 @@ CRYPTO MINER BOT — один файл.
 Запуск:      задайте переменную окружения BOT_TOKEN (или BOT_TOCEN) и выполните  python bot.py
 
 Особенности:
- • главное меню со всеми разделами + нижняя кнопка быстрого майнинга
+ • капча при первом входе (5 попыток, при провале — бан навсегда); прошедшие её больше не видят
+ • главное меню: таймер до следующего майнинга, кнопка обновления, автообновление по окончании КД
+ • майнинг открывается отдельным сообщением; нижняя кнопка «⛏ Майнить» делает то же самое
  • один активный майнер: КД зависят от категории (5 сек / 30 сек / 1 мин / 5 мин)
- • пропуск КД за 1 ⭐ (Telegram Stars), донат-магазин с осколками
- • возвышение редкости карты после 10 уровня (+10% к характеристикам, один раз)
+ • улучшения до 10 уровня без осколков; возвышение за 50 осколков (+20%) после 10 уровня
+ • списки карт по 3 штуки со стрелками
  • курсы обновляются раз в минуту и колеблются вокруг значения, заданного админом
- • ручной ввод сумм при покупке и продаже валюты
+ • ручной ввод сумм при покупке и продаже валюты, точный расчёт продажи по курсу
+ • донат-магазин (осколки за ⭐), пропуск КД за 1 ⭐
  • отзыв рассылок
  • премиум-эмодзи в тексте и на кнопках (с откатом на обычные, если недоступны)
 """
@@ -50,16 +53,20 @@ SKIP_STARS = 1                 # цена пропуска КД в звёзда�
 BUY_SPREAD = 0.02              # комиссия при покупке валюты за монеты
 MAX_LEVEL = 10
 RARITY_MAX = 1                 # сколько раз карту можно возвысить
-RARITY_MULT = 1.10             # +10% к характеристикам за каждую возвышенность
-PAGE = 8
+RARITY_MULT = 1.20             # +20% ко всем характеристикам за возвышение
+ASC_COST = 50                  # осколков на возвышение
+PAGE_CARDS = 3                 # карт в одном сообщении списка
+CAPTCHA_TRIES = 5              # попыток капчи до бана
 # (осколки, звёзды)
 SHARD_PACKS = [(10, 10), (50, 45), (150, 120)]
-KB_MINE = "⛏ Майнить"         # текст кнопки быстрого майнинга внизу
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("miner")
 BOT: Bot = None
 PREMIUM_BTN = True
+TIMERS = {}
+
+KB_MINE = "⛏ Майнить"         # текст кнопки быстрого майнинга внизу
 
 # ════════════════════════════ ЭМОДЗИ ════════════════════════════
 EM = {
@@ -143,14 +150,20 @@ async def _fb(make):
         raise
 
 
-async def show(ev, text, rows=None, toast=None):
-    """Изменяет сообщение (а не дублирует). Для Message — отправляет новое."""
+async def show(ev, text, rows=None, toast=None, menu=False):
+    """Изменяет сообщение (а не дублирует). menu=True — это главное меню (включается автообновление таймера)."""
     if isinstance(ev, CallbackQuery):
+        uid = ev.from_user.id
+        msg = ev.message
         try:
             await ev.answer(toast) if toast else await ev.answer()
         except Exception:
             pass
-        msg = ev.message
+        if menu:
+            x("UPDATE users SET menu_msg=?, menu_open=1 WHERE uid=?", (msg.message_id, uid))
+            schedule_menu_update(uid)
+        else:
+            x("UPDATE users SET menu_open=0 WHERE uid=? AND menu_msg=?", (uid, msg.message_id))
         try:
             await _fb(lambda p: msg.edit_text(text, reply_markup=render(rows, p) if rows else None))
         except TelegramBadRequest as ex:
@@ -175,6 +188,13 @@ async def edit_prompt(data, text, rows=None):
     except TelegramBadRequest as ex:
         if "not modified" not in str(ex).lower():
             log.warning("edit_prompt: %s", ex)
+
+
+async def del_msg(chat_id, mid):
+    try:
+        await BOT.delete_message(chat_id, mid)
+    except Exception:
+        pass
 
 
 async def kill(m: Message):
@@ -223,10 +243,16 @@ def ts_str(t):
     return datetime.fromtimestamp(t).strftime("%d.%m.%Y %H:%M") if t else "—"
 
 
+def fmt_left(sec):
+    s = max(0, math.ceil(sec))
+    m, s = divmod(s, 60)
+    return f"{m}:{s:02d}"
+
+
 # ════════════════════════════ КОНТЕНТ ════════════════════════════
 # (символ, базовая цена, волатильность %)
-CUR = [("DOGS", 0.5, 10), ("NOT", 0.8, 10), ("HMSTR", 1.2, 12), ("Gram", 2, 12), ("PIXFI", 3.5, 15),
-       ("ARB", 6, 15), ("LTC", 12, 18), ("USDT", 25, 5), ("ETH", 60, 20), ("BTC", 150, 25)]
+CUR = [("DOGS", 0.5, 10), ("NOT", 0.9, 10), ("HMSTR", 1.5, 12), ("Gram", 2.5, 12), ("PIXFI", 4, 15),
+       ("ARB", 8, 15), ("LTC", 15, 18), ("USDT", 1, 1), ("ETH", 80, 20), ("BTC", 200, 25)]
 CUR_BASE = {s: b for s, b, v in CUR}
 CUR_VOL = {s: v for s, b, v in CUR}
 CUR_LOWER = {s.lower(): s for s, _, _ in CUR}
@@ -265,14 +291,14 @@ for _i, (_n, _p, _s, _c, _ub, _ul) in enumerate(CARDS_RAW, start=1):
 
 
 def upg_cost(c, lvl):
-    """Цена улучшения с уровня lvl на lvl+1: (монеты, XP, осколки)."""
+    """Улучшение с уровня lvl на lvl+1 до 10 уровня: (монеты, XP, осколки=0)."""
     coins = int(round(c["ub"] * c["g"] ** (lvl - 1)))
-    return coins, max(1, coins // 5), (lvl * 5 if lvl >= 7 else 0)
+    return coins, max(1, coins // 5), 0
 
 
 def asc_cost(cid):
-    """Цена возвышения редкости карты (осколки)."""
-    return 10 + 2 * cid
+    """Возвышение редкости: фиксированная цена в осколках."""
+    return ASC_COST
 
 
 def unit_range(lvl):
@@ -314,13 +340,15 @@ def p_bonus(u):
 # ════════════════════════════ БАЗА ДАННЫХ ════════════════════════════
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
-TABLES = ["users", "user_cards", "balances", "rates", "promos", "promo_used", "meta", "broadcasts", "bc_msgs"]
+TABLES = ["users", "user_cards", "balances", "rates", "promos", "promo_used", "meta",
+          "broadcasts", "bc_msgs", "captcha"]
 
 # миграции для уже существующих баз
 MIGRATIONS = [
     "ALTER TABLE users ADD COLUMN active_cid INTEGER DEFAULT 0",
     "ALTER TABLE users ADD COLUMN next_mine REAL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN mine_msg INTEGER DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN menu_open INTEGER DEFAULT 0",
     "ALTER TABLE user_cards ADD COLUMN tier INTEGER DEFAULT 0",
     "ALTER TABLE rates ADD COLUMN anchor REAL",
 ]
@@ -351,6 +379,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS broadcasts(bid INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER,
         title TEXT, sent INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS bc_msgs(bid INTEGER, uid INTEGER, mid INTEGER, PRIMARY KEY(bid, uid));
+    CREATE TABLE IF NOT EXISTS captcha(uid INTEGER PRIMARY KEY, status TEXT, attempts INTEGER,
+        a INTEGER, b INTEGER, ans INTEGER, msg INTEGER DEFAULT 0);
     """)
     for stmt in MIGRATIONS:
         try:
@@ -359,6 +389,12 @@ def init_db():
             pass
     db.commit()
     fix_rates()
+    # одноразовый сброс курсов к новым базовым ценам (админские значения не трогаем после этого)
+    if meta_get("base_v2") is None:
+        for s, b, _ in CUR:
+            db.execute("UPDATE rates SET price=?, prev=?, anchor=? WHERE sym=?", (b, b, b, s))
+        db.commit()
+        meta_set("base_v2", "1")
 
 
 def q(sql, a=()):
@@ -438,7 +474,7 @@ def anchor_of(sym):
 
 
 def export_db():
-    data = {"version": 2, "time": int(time.time()), "tables": {}}
+    data = {"version": 3, "time": int(time.time()), "tables": {}}
     for t in TABLES:
         data["tables"][t] = [dict(r) for r in q(f"SELECT * FROM {t}")]
     return json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
@@ -504,6 +540,16 @@ async def rate_loop():
             await asyncio.sleep(30)
 
 
+def sell_coins(amount, sym):
+    """Сколько монет дадут за amount единиц sym по текущему курсу (вниз до целого)."""
+    return int(math.floor(amount * rate(sym) + 1e-9))
+
+
+def pct_amount(have, pct):
+    """Количество для продажи в процентах от баланса — одна формула для превью и продажи."""
+    return have if pct == 100 else floor4(have * pct / 100)
+
+
 # ════════════════════════════ МАЙНИНГ ════════════════════════════
 def card_income(c, lvl, tier, bonus):
     """Доход в минуту при непрерывном майнинге."""
@@ -530,30 +576,6 @@ def mine_card(uid, cid, u):
     return dict(ok=ok, got=got, xp=xp, shards=shards, sym=c["sym"], name=c["name"])
 
 
-def try_mine(uid):
-    """Майнинг активной карты. Возвращает (текст, кнопки)."""
-    u = get_user(uid)
-    cid = u["active_cid"]
-    if not cid or not owned(uid, cid):
-        return (f"{e('miner')} <b>Нет активной карты</b>\n\n"
-                f"Выберите карту, которая будет майнить, в разделе «Мои карты».",
-                [[B("Мои карты", "ol:c:0", "miner", "primary")], [BACK("menu")]])
-    c = CARDS[cid]
-    left = u["next_mine"] - time.time()
-    if left > 0:
-        text = (f"⏳ <b>{c['name']}</b> перезаряжается\n\nОсталось: <b>{math.ceil(left)} сек.</b>\n"
-                f"Можно подождать или пропустить КД за {SKIP_STARS} ⭐")
-        return text, [[B(f"Пропустить КД за {SKIP_STARS} ⭐", "skip", "⭐", "primary")],
-                      [B("Обновить", "mine", "🔄")], [BACK("menu")]]
-    lv0 = acc_level(u["xp_total"])
-    r = mine_card(uid, cid, get_user(uid))
-    lv1 = acc_level(get_user(uid)["xp_total"])
-    text = f"{e('pick')} <b>{c['name']}</b>\n\n{result_block(r)}"
-    if lv1 > lv0:
-        text += f"\n\n🎉 Новый уровень аккаунта: <b>{lv1}</b>!"
-    return text, [[B("Майнить ещё", "mine", "pick", "success")], [BACK("menu")]]
-
-
 def result_block(r):
     head = (f"{e('ok')} <b>Успех!</b>" if r["ok"] else f"{e('fail')} <b>Неудача</b> — выдано 30% награды")
     s = f"{head}\n{e(r['sym'])} +<b>{fu(r['got'])}</b> {r['sym']}\n{e('xp')} +{r['xp']} XP"
@@ -562,14 +584,59 @@ def result_block(r):
     return s
 
 
+def mining_text(uid, result=None):
+    """Текст и кнопки отдельного окна майнинга."""
+    u = get_user(uid)
+    cid = u["active_cid"]
+    if not cid or not owned(uid, cid):
+        return (f"{e('miner')} <b>Нет активной карты</b>\n\nВыберите карту в «Мои карты».",
+                [[B("Мои карты", "ol:c:0", "miner", "primary")], [B("Меню", "menu_new", "🏠")]])
+    left = u["next_mine"] - time.time()
+    if left > 0:
+        status = f"⏳ До следующего майнинга: <b>{math.ceil(left)} сек.</b>"
+    else:
+        status = f"{e('ok')} <b>Готово к майнингу</b>"
+    parts = [f"{e('pick')} <b>Майнинг</b>", active_line(uid)]
+    if result:
+        parts.append(result)
+    parts.append(status)
+    rows = []
+    if left > 0:
+        rows.append([B(f"Пропустить КД за {SKIP_STARS} ⭐", "skip", "⭐", "primary")])
+    else:
+        rows.append([B("Майнить", "md", "pick", "success")])
+    rows.append([B("Обновить", "mref", "🔄"), B("Меню", "menu_new", "🏠")])
+    return "\n\n".join(parts), rows
+
+
+async def send_mining(uid, chat_id):
+    """Открывает новое окно майнинга (старое окно майнинга удаляется)."""
+    old = q1("SELECT mine_msg FROM users WHERE uid=?", (uid,))
+    if old and old["mine_msg"]:
+        await del_msg(chat_id, old["mine_msg"])
+    text, rows = mining_text(uid)
+    sent = await _fb(lambda p: BOT.send_message(chat_id, text, reply_markup=render(rows, p)))
+    x("UPDATE users SET mine_msg=? WHERE uid=?", (sent.message_id, uid))
+
+
 # ════════════════════════════ ЭКРАНЫ: ИГРОК ════════════════════════════
 def active_line(uid):
     row = active_row(uid)
     if not row:
-        return f"{e('miner')} Активная карта: <b>не выбрана</b> — выберите её в «Мои карты»"
+        return f"{e('miner')} Активная карта: <b>не выбрана</b>"
     c = CARDS[row["card_id"]]
-    return (f"{e('miner')} Активная карта: <b>{c['name']}</b> · Lv{row['level']} · "
+    return (f"{e('miner')} <b>{c['name']}</b> · Lv{row['level']} · "
             f"{e(c['sym'])} {c['sym']} · {cd_text(c['id'])}")
+
+
+def cd_line(uid):
+    u = get_user(uid)
+    if not u["active_cid"]:
+        return ""
+    left = u["next_mine"] - time.time()
+    if left > 0:
+        return f"⏳ До следующего майнинга: <b>{fmt_left(left)}</b>"
+    return f"{e('ok')} Готово к майнингу"
 
 
 def main_menu(uid):
@@ -580,30 +647,58 @@ def main_menu(uid):
             f"{e('coin')} Монеты: <b>{num(u['coins'])}</b>\n"
             f"{e('shard')} Осколки: <b>{num(u['shards'])}</b>\n"
             f"{e('xp')} XP: <b>{num(u['xp'])}</b> · уровень: <b>{lvl}</b>\n\n"
-            f"{active_line(uid)}")
+            f"{active_line(uid)}\n{cd_line(uid)}")
     rows = [[B("Майнить", "mine", "pick", "success")],
             [B("Мои карты", "ol:c:0", "miner", "primary"), B("Магазин", "shop", "coin", "success")],
             [B("Улучшения", "ol:u:0", "up", "primary"), B("Инвентарь", "inv", "inv", "primary")],
             [B("Донат", "don", "shard"), B("Профиль", "profile", "xp")],
-            [B("Промокод", "promo", "🎟")]]
+            [B("Промокод", "promo", "🎟"), B("🔄 Обновить", "menu", None, "primary")]]
     return text, rows
 
 
-async def send_menu(m: Message, kb=False):
-    uid = m.from_user.id
-    await kill(m)
+async def send_main(chat_id, uid, kb=False):
+    """Новое главное меню в чате (старое меню удаляется)."""
     if kb:
-        tmp = await BOT.send_message(m.chat.id, "⛏ Быстрый майнинг — кнопка внизу", reply_markup=quick_kb())
-        await kill(tmp)  # клавиатура остаётся внизу и после удаления сообщения
+        tmp = await BOT.send_message(chat_id, "⛏ Быстрый майнинг — кнопка внизу", reply_markup=quick_kb())
+        await del_msg(chat_id, tmp.message_id)  # клавиатура остаётся внизу и после удаления
     old = q1("SELECT menu_msg FROM users WHERE uid=?", (uid,))
     if old and old["menu_msg"]:
-        try:
-            await BOT.delete_message(m.chat.id, old["menu_msg"])
-        except Exception:
-            pass
+        await del_msg(chat_id, old["menu_msg"])
     text, rows = main_menu(uid)
-    sent = await _fb(lambda p: BOT.send_message(m.chat.id, text, reply_markup=render(rows, p)))
-    x("UPDATE users SET menu_msg=? WHERE uid=?", (sent.message_id, uid))
+    sent = await _fb(lambda p: BOT.send_message(chat_id, text, reply_markup=render(rows, p)))
+    x("UPDATE users SET menu_msg=?, menu_open=1 WHERE uid=?", (sent.message_id, uid))
+    schedule_menu_update(uid)
+
+
+def schedule_menu_update(uid):
+    t = TIMERS.pop(uid, None)
+    if t and not t.done():
+        t.cancel()
+    TIMERS[uid] = asyncio.create_task(_menu_timer(uid))
+
+
+async def _menu_timer(uid):
+    """Ждёт окончания КД и сам обновляет главное меню, если оно открыто."""
+    try:
+        while True:
+            u = get_user(uid)
+            if not u or not u["menu_open"] or not u["menu_msg"] or not u["active_cid"]:
+                return
+            left = u["next_mine"] - time.time()
+            if left > 0:
+                await asyncio.sleep(left + 0.5)
+                continue
+            text, rows = main_menu(uid)
+            try:
+                await _fb(lambda p: BOT.edit_message_text(text, chat_id=uid, message_id=u["menu_msg"],
+                                                          reply_markup=render(rows, p)))
+            except TelegramBadRequest:
+                pass
+            return
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        log.exception("menu_timer")
 
 
 def profile_screen(uid):
@@ -632,13 +727,13 @@ def owned_screen(uid, page, mode):
     if not cards:
         return (f"{e('miner')} <b>{title}</b>\n\nУ вас пока нет карт.",
                 [[B("Магазин", "shop", "coin", "success")], [BACK("menu")]])
-    pages = max(1, math.ceil(len(cards) / PAGE))
+    pages = max(1, math.ceil(len(cards) / PAGE_CARDS))
     page = min(max(page, 0), pages - 1)
-    chunk = cards[page * PAGE:(page + 1) * PAGE]
+    chunk = cards[page * PAGE_CARDS:(page + 1) * PAGE_CARDS]
     hint = ("Нажмите карту, чтобы посмотреть или сделать её активной." if mode == "c"
             else "Нажмите карту, чтобы улучшить её.")
-    lines = [f"{e('miner')} <b>{title}</b>", hint, ""]
-    rows, line = [], []
+    lines = [f"{e('miner')} <b>{title}</b> · стр. {page + 1}/{pages}", hint, ""]
+    rows = []
     for r in chunk:
         c = CARDS[r["card_id"]]
         lvl, tier = r["level"], r["tier"] or 0
@@ -649,31 +744,19 @@ def owned_screen(uid, page, mode):
             lines.append(f"{mark}<b>{c['name']}</b> · Lv{lvl}/{MAX_LEVEL}{tag} · {e(c['sym'])} {c['sym']} · "
                          f"≈{fu(card_income(c, lvl, tier, p_bonus(u)))}/мин")
         elif lvl < MAX_LEVEL:
-            co, xp, sh = upg_cost(c, lvl)
-            extra = f" · {e('shard')}{sh}" if sh else ""
-            lines.append(f"<b>{c['name']}</b> Lv{lvl}→{lvl + 1}: {e('coin')}{short(co)} · {e('xp')}{short(xp)}{extra}")
+            co, xp, _ = upg_cost(c, lvl)
+            lines.append(f"<b>{c['name']}</b> Lv{lvl}→{lvl + 1}: {e('coin')}{short(co)} · {e('xp')}{short(xp)}")
         elif tier < RARITY_MAX:
-            lines.append(f"<b>{c['name']}</b> · Lv{lvl} · ✨ можно возвысить ({asc_cost(c['id'])} осколков)")
+            lines.append(f"<b>{c['name']}</b> · Lv{lvl} · ✨ возвысить ({ASC_COST} осколков)")
         else:
             lines.append(f"<b>{c['name']}</b> · {e('ok')} максимум")
-        if mode == "c":
-            style = "success" if active else None
-            emo = "ok" if active else c["sym"]
-        else:
-            style, emo = None, c["sym"]
-        line.append(B(f"{c['name']} · Lv{lvl}", f"card:{c['id']}:{mode}", emo, style))
-        if len(line) == 2:
-            rows.append(line)
-            line = []
-    if line:
-        rows.append(line)
+        style = ("success" if active else None) if mode == "c" else None
+        emo = ("ok" if active else c["sym"]) if mode == "c" else c["sym"]
+        rows.append([B(f"{c['name']} · Lv{lvl}", f"card:{c['id']}:{mode}", emo, style)])
     if pages > 1:
         rows.append([B("‹", f"ol:{mode}:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
                      B("›", f"ol:{mode}:{(page + 1) % pages}")])
-    if mode == "u":
-        rows.append([B("Донат: осколки ⭐", "don", "shard", "primary")])
-    else:
-        rows.append([B("Магазин", "shop", "coin", "success")])
+    rows.append([B("Магазин", "shop", "coin", "success")])
     rows.append([BACK("menu")])
     lines.append(f"\n{e('coin')} {num(u['coins'])} · {e('xp')} {num(u['xp'])} · {e('shard')} {num(u['shards'])}")
     return "\n".join(lines), rows
@@ -694,7 +777,7 @@ def card_screen(uid, cid, mode):
              f"{e('coin')} Баланс: {num(u['coins'])}"]
         rows = [[B(f"Купить за {short(c['price'])}", f"buy:{cid}:{mode}", "coin",
                      "success" if u["coins"] >= c["price"] else None)],
-                [BACK(f"cat:{c['cat']}")]]
+                [BACK(f"cat:{c['cat']}:0")]]
         return "\n".join(s), rows
 
     lvl, tier = row["level"], row["tier"] or 0
@@ -715,20 +798,20 @@ def card_screen(uid, cid, mode):
     else:
         rows.append([B("Сделать активной", f"act:{cid}:{mode}", "pick", "success")])
     if lvl < MAX_LEVEL:
-        co, xp, sh = upg_cost(c, lvl)
-        s.append(f"\nДо Lv{lvl + 1}: {e('coin')} {num(co)} · {e('xp')} {num(xp)} XP"
-                 + (f" · {e('shard')} {sh}" if sh else ""))
-        s.append(f"У вас: {e('coin')} {num(u['coins'])} · {e('xp')} {num(u['xp'])} · {e('shard')} {num(u['shards'])}")
-        can = u["coins"] >= co and u["xp"] >= xp and u["shards"] >= sh
+        co, xp, _ = upg_cost(c, lvl)
+        s.append(f"\nДо Lv{lvl + 1}: {e('coin')} {num(co)} · {e('xp')} {num(xp)} XP")
+        s.append(f"У вас: {e('coin')} {num(u['coins'])} · {e('xp')} {num(u['xp'])}")
+        can = u["coins"] >= co and u["xp"] >= xp
         rows.append([B(f"Улучшить до Lv{lvl + 1}", f"upg:{cid}:{mode}", "up", "success" if can else "primary")])
     elif tier < RARITY_MAX:
-        s.append(f"\n✨ <b>Возвышение редкости</b>: {e('shard')} {asc_cost(cid)} осколков → карта снова Lv1, "
-                 f"характеристики +{int((RARITY_MULT - 1) * 100)}%")
-        rows.append([B(f"Возвысить за {asc_cost(cid)}", f"asc:{cid}:{mode}", "shard",
-                       "success" if u["shards"] >= asc_cost(cid) else "primary")])
+        s.append(f"\n✨ <b>Возвышение редкости</b>: {e('shard')} {ASC_COST} осколков → карта снова Lv1, "
+                 f"все характеристики +{int((RARITY_MULT - 1) * 100)}%")
+        s.append(f"У вас осколков: {e('shard')} {num(u['shards'])}")
+        rows.append([B(f"Возвысить за {ASC_COST}", f"asc:{cid}:{mode}", "shard",
+                       "success" if u["shards"] >= ASC_COST else "primary")])
     else:
         s.append(f"\n{e('ok')} Максимальный уровень и редкость")
-    back = {"s": f"cat:{c['cat']}", "c": "ol:c:0", "u": "ol:u:0"}[mode]
+    back = {"s": f"cat:{c['cat']}:0", "c": "ol:c:0", "u": "ol:u:0"}[mode]
     rows.append([BACK(back)])
     return "\n".join(s), rows
 
@@ -740,29 +823,31 @@ def shop_screen(uid):
     rows = []
     for i, (n, a, b) in enumerate(CATS):
         got = sum(1 for k in range(a, b + 1) if k in have)
-        rows.append([B(f"{n} · {got}/{b - a + 1}", f"cat:{i}", None, "primary")])
+        rows.append([B(f"{n} · {got}/{b - a + 1}", f"cat:{i}:0", None, "primary")])
     rows.append([BACK("menu")])
     return text, rows
 
 
-def cat_screen(uid, ci):
+def cat_screen(uid, ci, page=0):
     u = get_user(uid)
     name, a, b = CATS[ci]
     have = {r["card_id"] for r in q("SELECT card_id FROM user_cards WHERE uid=?", (uid,))}
-    lines = [f"{e('miner')} <b>{name}</b>\n"]
-    rows, line = [], []
-    for k in range(a, b + 1):
+    ids = list(range(a, b + 1))
+    pages = max(1, math.ceil(len(ids) / PAGE_CARDS))
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * PAGE_CARDS:(page + 1) * PAGE_CARDS]
+    lines = [f"{e('miner')} <b>{name}</b> · стр. {page + 1}/{pages}\n"]
+    rows = []
+    for k in chunk:
         c = CARDS[k]
         mark = e("ok") if k in have else ""
         lines.append(f"<b>{k}. {c['name']}</b> {mark}\n   {e('coin')} {short(c['price'])} · {e(c['sym'])} {c['sym']} · "
                      f"шанс {int(c['chance'] * 100)}% · {cd_text(k)}")
-        line.append(B(f"{c['name']} · {short(c['price'])}", f"card:{k}:s", "ok" if k in have else c["sym"],
-                      "success" if (k not in have and u["coins"] >= c["price"]) else None))
-        if len(line) == 2:
-            rows.append(line)
-            line = []
-    if line:
-        rows.append(line)
+        rows.append([B(f"{c['name']} · {short(c['price'])}", f"card:{k}:s", "ok" if k in have else c["sym"],
+                       "success" if (k not in have and u["coins"] >= c["price"]) else None)])
+    if pages > 1:
+        rows.append([B("‹", f"cat:{ci}:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
+                     B("›", f"cat:{ci}:{(page + 1) % pages}")])
     rows.append([BACK("shop")])
     lines.append(f"\n{e('coin')} Баланс: <b>{num(u['coins'])}</b>")
     return "\n".join(lines), rows
@@ -772,18 +857,18 @@ def inv_screen(uid):
     u = get_user(uid)
     rts = all_rates()
     left = max(0, int(RATE_INTERVAL - (time.time() - float(meta_get("rates_ts", "0")))))
-    lines = [f"{e('inv')} <b>Инвентарь</b>\n", active_line(uid), "", "<b>Курсы валют</b>"]
+    lines = []
     for s, _, _ in CUR:
         p, pr = rts[s]
         trend = e("up") if p >= pr else e("down")
-        lines.append(f"{e(s)} <b>{s}</b> — {fp(p)} {e('coin')} {trend} · у вас: {fu(bal(uid, s))}")
-    lines.append(f"\nКурс обновляется раз в минуту (через {left} сек.). "
-                 f"Нажмите «Обновить курс», чтобы увидеть текущий.")
-    lines.append(f"\n{e('coin')} Баланс: <b>{num(u['coins'])}</b>")
+        lines.append(f"{e(s)} <b>{s}</b> {fp(p)} {trend} · {fu(bal(uid, s))}")
+    text = (f"{e('inv')} <b>Инвентарь</b>\n{active_line(uid)}\n\n"
+            f"<blockquote>" + "\n".join(lines) + f"\n⏱ курс через {left} сек.</blockquote>\n"
+            f"{e('coin')} Баланс: <b>{num(u['coins'])}</b>")
     rows = [[B("Купить валюту", "ibuy", "up", "success"), B("Продать валюту", "isell", "down", "danger")],
-            [B("Обновить курс", "invr", "🔄", "primary"), B("Выбрать карту", "ol:c:0", "miner")],
+            [B("Обновить курс", "invr", "🔄", "primary"), B("Мои карты", "ol:c:0", "miner")],
             [BACK("menu")]]
-    return "\n".join(lines), rows
+    return text, rows
 
 
 def buy_screen(uid, sym, notice=""):
@@ -805,8 +890,12 @@ def buy_screen(uid, sym, notice=""):
 def sell_screen(uid, sym, notice=""):
     have = bal(uid, sym)
     p = rate(sym)
-    text = (f"{e(sym)} <b>Продажа {sym}</b>\n\nКурс: {fp(p)} {e('coin')}\n"
-            f"У вас: {e(sym)} <b>{fu(have)}</b> ≈ {e('coin')} {num(have * p)}\n\nСколько продать?")
+    lines = [f"{e(sym)} <b>Продажа {sym}</b>\n",
+             f"Курс: {fp(p)} {e('coin')}",
+             f"У вас: {e(sym)} <b>{fu(have)}</b> ≈ {e('coin')} <b>{num(sell_coins(have, sym))}</b>"]
+    text = "\n".join(lines)
+    preview = "\n".join(f"{pc}% → {num(sell_coins(pct_amount(have, pc), sym))} монет" for pc in (25, 50, 100))
+    text += f"\n\n<blockquote>{preview}</blockquote>\nСколько продать?"
     if notice:
         text = notice + "\n\n" + text
     rows = [[B("25%", f"sd:{sym}:25", "down"), B("50%", f"sd:{sym}:50", "down")],
@@ -832,7 +921,7 @@ def do_buy(uid, sym, spend):
 
 def sell_units(uid, sym, amount):
     """Продаёт amount единиц sym; возвращает полученные монеты."""
-    coins = int(amount * rate(sym))
+    coins = sell_coins(amount, sym)
     add_bal(uid, sym, -amount)
     x("UPDATE users SET coins=coins+? WHERE uid=?", (coins, uid))
     if sym in RARE and coins > 0:
@@ -847,11 +936,55 @@ def do_sell(uid, sym, amount):
     if amount > have + 1e-9:
         return False, f"Не хватает {sym}: у вас {fu(have)}"
     amount = min(amount, have)
-    coins = int(amount * rate(sym))
+    coins = sell_coins(amount, sym)
     if coins < 1:
         return False, "Слишком маленькая сумма для продажи"
     sell_units(uid, sym, amount)
     return True, f"{e('ok')} Продано <b>{fu(amount)}</b> {sym} за {e('coin')} <b>{num(coins)}</b>"
+
+
+# ════════════════════════════ КАПЧА ════════════════════════════
+def cap_row(uid):
+    return q1("SELECT * FROM captcha WHERE uid=?", (uid,))
+
+
+def new_question():
+    a = random.randint(2, 19)
+    b = random.randint(2, 19)
+    ans = a + b
+    opts = {ans}
+    while len(opts) < 4:
+        o = ans + random.randint(-6, 6)
+        if o > 0 and o != ans:
+            opts.add(o)
+    opts = list(opts)
+    random.shuffle(opts)
+    return a, b, ans, opts
+
+
+def captcha_text(a, b, left):
+    return (f"🤖 <b>Проверка</b>\n\nПодтвердите, что вы не бот.\n"
+            f"Сколько будет <b>{a} + {b}</b>?\n\nПопыток осталось: <b>{left}</b>")
+
+
+async def send_captcha(chat_id, uid, edit_mid=None):
+    row = cap_row(uid)
+    a, b, ans, opts = new_question()
+    status = row["status"] if row else "pending"
+    attempts = row["attempts"] if row else CAPTCHA_TRIES
+    x("INSERT INTO captcha(uid,status,attempts,a,b,ans,msg) VALUES(?,?,?,?,?,?,0) "
+      "ON CONFLICT(uid) DO UPDATE SET a=excluded.a, b=excluded.b, ans=excluded.ans",
+      (uid, status, attempts, a, b, ans))
+    text = captcha_text(a, b, attempts)
+    rows = [[B(str(o), f"cp:{o}") for o in opts[:2]], [B(str(o), f"cp:{o}") for o in opts[2:]]]
+    if edit_mid:
+        await _fb(lambda p: BOT.edit_message_text(text, chat_id=chat_id, message_id=edit_mid,
+                                                  reply_markup=render(rows, p)))
+    else:
+        if row and row["msg"]:
+            await del_msg(chat_id, row["msg"])
+        sent = await _fb(lambda p: BOT.send_message(chat_id, text, reply_markup=render(rows, p)))
+        x("UPDATE captcha SET msg=? WHERE uid=?", (sent.message_id, uid))
 
 
 # ════════════════════════════ РОУТЕРЫ ════════════════════════════
@@ -879,6 +1012,38 @@ class S(StatesGroup):
     a_promo_new = State()
 
 
+class Gate(BaseMiddleware):
+    """Капча: пока пользователь её не прошёл, он ничего не может делать. Бан — навсегда."""
+
+    async def __call__(self, handler, event, data):
+        u = data.get("event_from_user")
+        if u is None or u.is_bot or u.id in ADMINS:
+            return await handler(event, data)
+        row = cap_row(u.id)
+        status = row["status"] if row else None
+        if status == "passed":
+            return await handler(event, data)
+        if status == "banned":
+            if isinstance(event, CallbackQuery):
+                await alert(event, "Доступ заблокирован")
+            return None
+        if isinstance(event, CallbackQuery):
+            if event.data and event.data.startswith("cp:"):
+                return await handler(event, data)
+            await alert(event, "Сначала пройдите проверку")
+            if not (row and row["msg"]):
+                await send_captcha(event.message.chat.id, u.id)
+            return None
+        if isinstance(event, Message):
+            is_start = (event.text or "").startswith("/start")
+            if is_start or not (row and row["msg"]):
+                await send_captcha(event.chat.id, u.id)
+            else:
+                await BOT.send_message(event.chat.id, "⬆️ Сначала пройдите проверку, выбрав ответ под сообщением.")
+            return None
+        return None
+
+
 class Touch(BaseMiddleware):
     async def __call__(self, handler, event, data):
         u = data.get("event_from_user")
@@ -895,21 +1060,46 @@ class ClearState(BaseMiddleware):
         return await handler(event, data)
 
 
+@router.callback_query(F.data.startswith("cp:"))
+async def h_captcha(ev: CallbackQuery):
+    uid = ev.from_user.id
+    row = cap_row(uid)
+    if not row or row["status"] == "banned":
+        return await ev.answer()
+    if row["status"] == "passed":
+        return await ev.answer("Проверка уже пройдена")
+    opt = int(ev.data.split(":")[1])
+    chat_id = ev.message.chat.id
+    if opt == row["ans"]:
+        x("UPDATE captcha SET status='passed', msg=0 WHERE uid=?", (uid,))
+        await ev.answer("✅ Верно")
+        try:
+            await BOT.edit_message_text("✅ Проверка пройдена!", chat_id=chat_id, message_id=ev.message.message_id)
+        except Exception:
+            pass
+        await send_main(chat_id, uid, kb=True)
+        return
+    att = row["attempts"] - 1
+    if att <= 0:
+        x("UPDATE captcha SET status='banned', attempts=0 WHERE uid=?", (uid,))
+        await ev.answer("Доступ заблокирован навсегда", show_alert=True)
+        try:
+            await BOT.edit_message_text("⛔ Доступ заблокирован навсегда.", chat_id=chat_id,
+                                        message_id=ev.message.message_id)
+        except Exception:
+            pass
+        return
+    x("UPDATE captcha SET attempts=? WHERE uid=?", (att, uid))
+    await ev.answer(f"❌ Неверно, попыток осталось: {att}")
+    await send_captcha(chat_id, uid, edit_mid=ev.message.message_id)
+
+
 # ---------- быстрый майнинг (нижняя кнопка) ----------
 @early.message(F.text == KB_MINE)
 async def h_quick(m: Message, state: FSMContext):
     await state.clear()
     await kill(m)
-    uid = m.from_user.id
-    text, rows = try_mine(uid)
-    old = q1("SELECT mine_msg FROM users WHERE uid=?", (uid,))
-    if old and old["mine_msg"]:
-        try:
-            await BOT.delete_message(m.chat.id, old["mine_msg"])
-        except Exception:
-            pass
-    sent = await _fb(lambda p: BOT.send_message(m.chat.id, text, reply_markup=render(rows, p)))
-    x("UPDATE users SET mine_msg=? WHERE uid=?", (sent.message_id, uid))
+    await send_mining(m.from_user.id, m.chat.id)
 
 
 # ---------- основное ----------
@@ -917,7 +1107,7 @@ async def h_quick(m: Message, state: FSMContext):
 @router.message(Command("menu"))
 async def h_start(m: Message, state: FSMContext):
     await state.clear()
-    await send_menu(m, kb=True)
+    await send_main(m.chat.id, m.from_user.id, kb=True)  # команду /start в чате не удаляем
 
 
 @router.callback_query(F.data == "noop")
@@ -928,8 +1118,13 @@ async def h_noop(ev: CallbackQuery):
 @router.callback_query(F.data == "menu")
 async def h_menu(ev: CallbackQuery):
     t, r = main_menu(ev.from_user.id)
-    await show(ev, t, r)
-    x("UPDATE users SET menu_msg=? WHERE uid=?", (ev.message.message_id, ev.from_user.id))
+    await show(ev, t, r, menu=True)
+
+
+@router.callback_query(F.data == "menu_new")
+async def h_menu_new(ev: CallbackQuery):
+    await ev.answer()
+    await send_main(ev.message.chat.id, ev.from_user.id)
 
 
 @router.callback_query(F.data == "profile")
@@ -941,8 +1136,35 @@ async def h_profile(ev: CallbackQuery):
 # ---------- майнинг ----------
 @router.callback_query(F.data == "mine")
 async def h_mine(ev: CallbackQuery):
-    t, r = try_mine(ev.from_user.id)
+    await ev.answer()
+    await send_mining(ev.from_user.id, ev.message.chat.id)
+
+
+@router.callback_query(F.data == "mref")
+async def h_mref(ev: CallbackQuery):
+    t, r = mining_text(ev.from_user.id)
     await show(ev, t, r)
+
+
+@router.callback_query(F.data == "md")
+async def h_mine_do(ev: CallbackQuery):
+    uid = ev.from_user.id
+    u = get_user(uid)
+    cid = u["active_cid"]
+    if not cid or not owned(uid, cid):
+        return await alert(ev, "Нет активной карты")
+    if u["next_mine"] - time.time() > 0:
+        return await alert(ev, "Карта ещё перезаряжается")
+    c = CARDS[cid]
+    lv0 = acc_level(u["xp_total"])
+    r = mine_card(uid, cid, u)
+    lv1 = acc_level(get_user(uid)["xp_total"])
+    result = f"{result_block(r)}"
+    if lv1 > lv0:
+        result += f"\n🎉 Новый уровень аккаунта: <b>{lv1}</b>!"
+    result = f"<b>{c['name']}</b>\n{result}"
+    t, rows = mining_text(uid, result)
+    await show(ev, t, rows)
 
 
 @router.callback_query(F.data == "skip")
@@ -968,8 +1190,8 @@ async def send_invoice(ev, title, desc, payload, stars):
 async def h_don(ev: CallbackQuery):
     u = get_user(ev.from_user.id)
     text = (f"{e('shard')} <b>Донат-магазин</b>\n\n"
-            f"<b>Осколки</b> нужны для улучшения карт с 7-го уровня и для возвышения редкости "
-            f"(после 10 уровня карта начинает заново с характеристиками +10%, один раз). "
+            f"<b>Осколки</b> нужны для возвышения редкости карты: после 10 уровня карта начинает заново "
+            f"с 1 уровня, но все характеристики +{int((RARITY_MULT - 1) * 100)}% (стоимость {ASC_COST}, один раз). "
             f"Также осколки выпадают при майнинге.\n\n"
             f"У вас: {e('shard')} <b>{num(u['shards'])}</b>")
     rows = [[B(f"{sh} осколков — {st} ⭐", f"pay:{i}", "shard", "primary")] for i, (sh, st) in enumerate(SHARD_PACKS)]
@@ -999,15 +1221,13 @@ async def h_paid(m: Message):
     x("UPDATE users SET stars=stars+? WHERE uid=?", (p.total_amount, uid))
     old = INVOICES.pop(uid, None)
     if old:
-        try:
-            await BOT.delete_message(m.chat.id, old)
-        except Exception:
-            pass
+        await del_msg(m.chat.id, old)
     await kill(m)
     if p.invoice_payload == "skip":
         x("UPDATE users SET next_mine=0 WHERE uid=?", (uid,))
         text = f"{e('ok')} КД сброшен. Майнить можно прямо сейчас!"
         rows = [[B("Майнить", "mine", "pick", "success")]]
+        schedule_menu_update(uid)
     else:
         sh = int(p.invoice_payload.split(":")[1])
         x("UPDATE users SET shards=shards+? WHERE uid=?", (sh, uid))
@@ -1025,7 +1245,8 @@ async def h_shop(ev: CallbackQuery):
 
 @router.callback_query(F.data.startswith("cat:"))
 async def h_cat(ev: CallbackQuery):
-    t, r = cat_screen(ev.from_user.id, int(ev.data.split(":")[1]))
+    _, ci, page = ev.data.split(":")
+    t, r = cat_screen(ev.from_user.id, int(ci), int(page))
     await show(ev, t, r)
 
 
@@ -1087,17 +1308,15 @@ async def h_upg(ev: CallbackQuery):
         return await alert(ev, "Максимальный уровень")
     c = CARDS[cid]
     u = get_user(uid)
-    co, xp, sh = upg_cost(c, lvl)
+    co, xp, _ = upg_cost(c, lvl)
     lack = []
     if u["coins"] < co:
         lack.append(f"монет: {num(co - u['coins'])}")
     if u["xp"] < xp:
         lack.append(f"XP: {num(xp - u['xp'])}")
-    if u["shards"] < sh:
-        lack.append(f"осколков: {sh - u['shards']}")
     if lack:
         return await alert(ev, "Не хватает " + ", ".join(lack))
-    x("UPDATE users SET coins=coins-?, xp=xp-?, shards=shards-? WHERE uid=?", (co, xp, sh, uid))
+    x("UPDATE users SET coins=coins-?, xp=xp-? WHERE uid=?", (co, xp, uid))
     x("UPDATE user_cards SET level=level+1 WHERE uid=? AND card_id=?", (uid, cid))
     t, r = card_screen(uid, cid, mode)
     await show(ev, f"{e('ok')} <b>Улучшено до Lv{lvl + 1}!</b>\n\n" + t, r, toast=f"Lv{lvl + 1} ✅")
@@ -1203,13 +1422,13 @@ async def h_isell(ev: CallbackQuery):
     if not held:
         return await show(ev, f"{e('down')} <b>Продажа валюты</b>\n\nПродавать пока нечего — добывайте валюту.",
                           [[B("Майнить", "mine", "pick", "success")], [BACK("inv")]])
-    text = f"{e('down')} <b>Продажа валюты</b>\n\nВыберите валюту.\n"
+    lines = []
     total = 0
     rows, line = [], []
     for s, a in held:
-        val = a * rate(s)
+        val = sell_coins(a, s)
         total += val
-        text += f"\n{e(s)} <b>{s}</b>: {fu(a)} ≈ {e('coin')} {num(val)}"
+        lines.append(f"{e(s)} <b>{s}</b>: {fu(a)} ≈ {e('coin')} {num(val)}")
         line.append(B(f"{s} · {fu(a)}", f"sellc:{s}", s, "danger"))
         if len(line) == 2:
             rows.append(line)
@@ -1218,6 +1437,8 @@ async def h_isell(ev: CallbackQuery):
         rows.append(line)
     rows.append([B(f"Продать всё ≈ {short(total)}", "sellall", "coin", "danger")])
     rows.append([BACK("inv")])
+    text = (f"{e('down')} <b>Продажа валюты</b>\n\nВыберите валюту.\n\n"
+            f"<blockquote>" + "\n".join(lines) + "</blockquote>")
     await show(ev, text, rows)
 
 
@@ -1231,8 +1452,7 @@ async def h_sellc(ev: CallbackQuery):
 async def h_sd(ev: CallbackQuery):
     _, sym, pct = ev.data.split(":")
     uid = ev.from_user.id
-    have = bal(uid, sym)
-    amount = have if pct == "100" else floor4(have * int(pct) / 100)
+    amount = pct_amount(bal(uid, sym), int(pct))
     ok, msg = do_sell(uid, sym, amount)
     t, r = sell_screen(uid, sym, msg if ok else f"{e('no')} {msg}")
     await show(ev, t, r)
@@ -1272,13 +1492,14 @@ async def h_sellall(ev: CallbackQuery):
     total, parts = 0, []
     for s, _, _ in CUR:
         a = bal(uid, s)
-        if a > 0 and int(a * rate(s)) >= 1:
+        if a > 0 and sell_coins(a, s) >= 1:
             c = sell_units(uid, s, a)
             total += c
             parts.append(f"{e(s)} {fu(a)} {s} → {e('coin')} {num(c)}")
     if not parts:
         return await alert(ev, "Нечего продавать")
-    text = f"{e('ok')} <b>Всё продано</b>\n\n" + "\n".join(parts) + f"\n\nИтого: {e('coin')} <b>{num(total)}</b>"
+    text = f"{e('ok')} <b>Всё продано</b>\n\n<blockquote>" + "\n".join(parts) + \
+           f"</blockquote>\n\nИтого: {e('coin')} <b>{num(total)}</b>"
     await show(ev, text, [[BACK("inv")]])
 
 
@@ -1352,7 +1573,7 @@ def panel_screen():
             [B("Сбросы", "a:reset", "🔄", "danger"), B("Промокоды", "a:promo", "🎟")],
             [B("Рассылка", "a:bc", "📢"), B("Рассылки", "a:bcl", "🗂")],
             [B("База данных", "a:db", "🗄")],
-            [B("В меню игры", "menu", "pick")]]
+            [B("В меню игры", "menu_new", "pick")]]
     return text, rows
 
 
@@ -1362,10 +1583,7 @@ async def a_cmd_panel(m: Message, state: FSMContext):
     await kill(m)
     old = PANEL_MSG.pop(m.from_user.id, None)
     if old:
-        try:
-            await BOT.delete_message(m.chat.id, old)
-        except Exception:
-            pass
+        await del_msg(m.chat.id, old)
     t, r = panel_screen()
     sent = await _fb(lambda p: BOT.send_message(m.chat.id, t, reply_markup=render(r, p)))
     PANEL_MSG[m.from_user.id] = sent.message_id
@@ -1924,6 +2142,9 @@ async def main():
     init_db()
     BOT = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(Gate())
+    dp.callback_query.outer_middleware(Gate())
+    dp.pre_checkout_query.outer_middleware(Gate())
     dp.message.outer_middleware(Touch())
     dp.callback_query.outer_middleware(Touch())
     dp.pre_checkout_query.outer_middleware(Touch())
