@@ -363,7 +363,7 @@ def p_bonus(u):
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 TABLES = ["users", "user_cards", "balances", "rates", "promos", "promo_used", "meta",
-          "broadcasts", "bc_msgs", "captcha"]
+          "broadcasts", "bc_msgs", "captcha", "unban_requests"]
 
 # миграции для уже существующих баз
 MIGRATIONS = [
@@ -375,6 +375,7 @@ MIGRATIONS = [
     "ALTER TABLE users ADD COLUMN auto_until REAL DEFAULT 0",
     "ALTER TABLE user_cards ADD COLUMN tier INTEGER DEFAULT 0",
     "ALTER TABLE rates ADD COLUMN anchor REAL",
+    "ALTER TABLE captcha ADD COLUMN passed_at INTEGER DEFAULT 0",
 ]
 
 
@@ -405,6 +406,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS bc_msgs(bid INTEGER, uid INTEGER, mid INTEGER, PRIMARY KEY(bid, uid));
     CREATE TABLE IF NOT EXISTS captcha(uid INTEGER PRIMARY KEY, status TEXT, attempts INTEGER,
         a INTEGER, b INTEGER, ans INTEGER, msg INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS unban_requests(uid INTEGER PRIMARY KEY, status TEXT, created INTEGER);
     """)
     for stmt in MIGRATIONS:
         try:
@@ -1105,35 +1107,55 @@ def cap_row(uid):
     return q1("SELECT * FROM captcha WHERE uid=?", (uid,))
 
 
+CAPTCHA_EMOJI = ["🦁", "🐯", "🐱", "🐼", "🐹", "🦊", "🐮", "🐷", "🐗", "🦄", "🐴", "🫎",
+                 "🐸", "🐢", "🦕", "🐉", "🐑", "🦏", "🦛", "🦒", "🐅"]
+
+
 def new_question():
-    a = random.randint(2, 19)
-    b = random.randint(2, 19)
-    ans = a + b
-    opts = {ans}
-    while len(opts) < 4:
-        o = ans + random.randint(-6, 6)
-        if o > 0 and o != ans:
-            opts.add(o)
-    opts = list(opts)
-    random.shuffle(opts)
-    return a, b, ans, opts
+    """Возвращает (индекс целевого эмодзи, 9 индексов для сетки кнопок)."""
+    target = random.randrange(len(CAPTCHA_EMOJI))
+    others = [i for i in range(len(CAPTCHA_EMOJI)) if i != target]
+    grid = [target] + random.sample(others, 8)
+    random.shuffle(grid)
+    return target, grid
 
 
-def captcha_text(a, b, left):
+def captcha_text(target, left):
     return (f"🤖 <b>Проверка</b>\n\nПодтвердите, что вы не бот.\n"
-            f"Сколько будет <b>{a} + {b}</b>?\n\nПопыток осталось: <b>{left}</b>")
+            f"Нажмите на эмодзи <b>{CAPTCHA_EMOJI[target]}</b>\n\n"
+            f"Попыток осталось: <b>{left}</b>")
+
+
+def unban_row(uid):
+    return q1("SELECT * FROM unban_requests WHERE uid=?", (uid,))
+
+
+async def ban_notice(chat_id, uid):
+    """Сообщение заблокированному пользователю: заявка на разбан или её статус."""
+    ur = unban_row(uid)
+    if not ur:
+        text = ("⛔ <b>Доступ заблокирован навсегда</b>\n\n"
+                "Если вы считаете, что это ошибка, отправьте заявку на разбан администраторам.")
+        rows = [[B("📨 Заявка на разбан", "ban_req", None, "primary")]]
+    elif ur["status"] == "pending":
+        text = "⏳ Заявка на разбан уже отправлена. Ждите решения администраторов."
+        rows = None
+    else:
+        text = "⛔ Заявка на разбан отклонена администраторами."
+        rows = None
+    await _fb(lambda p: BOT.send_message(chat_id, text, reply_markup=render(rows, p) if rows else None))
 
 
 async def send_captcha(chat_id, uid, edit_mid=None):
     row = cap_row(uid)
-    a, b, ans, opts = new_question()
+    target, grid = new_question()
     status = row["status"] if row else "pending"
     attempts = row["attempts"] if row else CAPTCHA_TRIES
-    x("INSERT INTO captcha(uid,status,attempts,a,b,ans,msg) VALUES(?,?,?,?,?,?,0) "
-      "ON CONFLICT(uid) DO UPDATE SET a=excluded.a, b=excluded.b, ans=excluded.ans",
-      (uid, status, attempts, a, b, ans))
-    text = captcha_text(a, b, attempts)
-    rows = [[B(str(o), f"cp:{o}") for o in opts[:2]], [B(str(o), f"cp:{o}") for o in opts[2:]]]
+    x("INSERT INTO captcha(uid,status,attempts,a,b,ans,msg) VALUES(?,?,?,0,0,?,0) "
+      "ON CONFLICT(uid) DO UPDATE SET ans=excluded.ans",
+      (uid, status, attempts, target))
+    text = captcha_text(target, attempts)
+    rows = [[B(CAPTCHA_EMOJI[i], f"cp:{i}") for i in grid[r * 3:(r + 1) * 3]] for r in range(3)]
     if edit_mid:
         await _fb(lambda p: BOT.edit_message_text(text, chat_id=chat_id, message_id=edit_mid,
                                                   reply_markup=render(rows, p)))
@@ -1183,7 +1205,12 @@ class Gate(BaseMiddleware):
             return await handler(event, data)
         if status == "banned":
             if isinstance(event, CallbackQuery):
+                if event.data == "ban_req":
+                    return await handler(event, data)
                 await alert(event, "Доступ заблокирован")
+                return None
+            if isinstance(event, Message):
+                await ban_notice(event.chat.id, u.id)
             return None
         if isinstance(event, CallbackQuery):
             if event.data and event.data.startswith("cp:"):
@@ -1229,7 +1256,7 @@ async def h_captcha(ev: CallbackQuery):
     opt = int(ev.data.split(":")[1])
     chat_id = ev.message.chat.id
     if opt == row["ans"]:
-        x("UPDATE captcha SET status='passed', msg=0 WHERE uid=?", (uid,))
+        x("UPDATE captcha SET status='passed', msg=0, passed_at=? WHERE uid=?", (int(time.time()), uid))
         await ev.answer("✅ Верно")
         try:
             await BOT.edit_message_text("✅ Проверка пройдена!", chat_id=chat_id, message_id=ev.message.message_id)
@@ -1246,10 +1273,59 @@ async def h_captcha(ev: CallbackQuery):
                                         message_id=ev.message.message_id)
         except Exception:
             pass
+        await ban_notice(chat_id, uid)
         return
     x("UPDATE captcha SET attempts=? WHERE uid=?", (att, uid))
     await ev.answer(f"❌ Неверно, попыток осталось: {att}")
     await send_captcha(chat_id, uid, edit_mid=ev.message.message_id)
+
+
+@router.callback_query(F.data == "ban_req")
+async def h_ban_req(ev: CallbackQuery):
+    uid = ev.from_user.id
+    row = cap_row(uid)
+    if not row or row["status"] != "banned":
+        return await ev.answer()
+    if unban_row(uid):
+        return await alert(ev, "Заявка уже отправлена")
+    x("INSERT INTO unban_requests(uid,status,created) VALUES(?,?,?)", (uid, "pending", int(time.time())))
+    await ev.answer("Заявка отправлена ✅")
+    try:
+        await BOT.edit_message_text("⏳ Заявка на разбан отправлена. Ждите решения администраторов.",
+                                    chat_id=ev.message.chat.id, message_id=ev.message.message_id)
+    except Exception:
+        pass
+    text = (f"📨 <b>Заявка на разбан</b>\n\n{esc(ev.from_user.full_name)} @{esc(ev.from_user.username or '—')}\n"
+            f"ID: <code>{uid}</code>")
+    rows = [[B("Разбанить", f"ub:ok:{uid}", "ok", "success"), B("Отклонить", f"ub:no:{uid}", "no", "danger")]]
+    for admin in ADMINS:
+        try:
+            await _fb(lambda p, a=admin: BOT.send_message(a, text, reply_markup=render(rows, p)))
+        except Exception:
+            log.warning("Не удалось отправить заявку админу %s", admin)
+
+
+@ar.callback_query(F.data.startswith("ub:"))
+async def h_unban_decide(ev: CallbackQuery):
+    _, action, uid = ev.data.split(":")
+    uid = int(uid)
+    ur = unban_row(uid)
+    if not ur or ur["status"] != "pending":
+        return await alert(ev, "Заявка уже обработана")
+    if action == "ok":
+        x("UPDATE captcha SET status='pending', attempts=?, msg=0 WHERE uid=?", (CAPTCHA_TRIES, uid))
+        x("UPDATE unban_requests SET status='approved' WHERE uid=?", (uid,))
+        notice = "✅ Заявка одобрена. Нажмите /start и пройдите проверку заново."
+        verdict = "✅ Разбанен"
+    else:
+        x("UPDATE unban_requests SET status='rejected' WHERE uid=?", (uid,))
+        notice = "❌ Заявка на разбан отклонена администраторами."
+        verdict = "❌ Заявка отклонена"
+    try:
+        await BOT.send_message(uid, notice)
+    except Exception:
+        pass
+    await show(ev, f"{verdict}: <code>{uid}</code>", None)
 
 
 # ---------- быстрый майнинг (нижняя кнопка) ----------
@@ -1780,7 +1856,8 @@ def panel_screen():
             [B("Курсы", "a:rates", "up", "primary"), B("Выдать", "a:give", "coin", "success")],
             [B("Сбросы", "a:reset", "🔄", "danger"), B("Промокоды", "a:promo", "🎟")],
             [B("Рассылка", "a:bc", "📢"), B("Рассылки", "a:bcl", "🗂")],
-            [B("База данных", "a:db", "🗄"), B("В меню игры", "menu_new", "pick")]]
+            [B("База данных", "a:db", "🗄"), B("В меню игры", "menu_new", "pick")],
+            [B("Заявки на разбан", "a:ub", "🚫", "primary")]]
     return text, rows
 
 
@@ -2267,6 +2344,21 @@ async def a_bcrok(ev: CallbackQuery):
         return await alert(ev, "Эта рассылка уже отозвана")
     await show(ev, f"⏳ Отзываю рассылку #{bid}…", None)
     asyncio.create_task(_revoke(bid, ev.message.chat.id, ev.message.message_id))
+
+
+@ar.callback_query(F.data == "a:ub")
+async def a_ub(ev: CallbackQuery):
+    rs = q("SELECT uid, created FROM unban_requests WHERE status='pending' ORDER BY created LIMIT 10")
+    if not rs:
+        return await show(ev, "🚫 <b>Заявки на разбан</b>\n\nНовых заявок нет.", [[BACK("a:home")]])
+    lines = ["🚫 <b>Заявки на разбан</b>\n"]
+    rows = []
+    for r in rs:
+        lines.append(f"<code>{r['uid']}</code> · {ts_str(r['created'])}")
+        rows.append([B("Разбанить", f"ub:ok:{r['uid']}", "ok", "success"),
+                     B("Отклонить", f"ub:no:{r['uid']}", "no", "danger")])
+    rows.append([BACK("a:home")])
+    await show(ev, "\n".join(lines), rows)
 
 
 # ---------- промокоды (админ) ----------
